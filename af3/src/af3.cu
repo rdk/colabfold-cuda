@@ -734,9 +734,10 @@ static int foldMain(int argc, char** argv) {
   // tell: the kernels raise a device flag instead, read here after a batch's host work (fl90::pvOverflowed). Raised, nothing of
   // the group is kept, f32 accumulators are set for the rest of this fold, and the group runs again from its inputs as a later
   // seed's starts - zero recycled state, its own captures. The times printed include the run thrown away, and say so. Several
-  // GPUs (the ranks leave after the trunk), --frames (streamed as the steps run) and --embeddings-only (no samples) keep f32 accumulators from the start.
+  // GPUs (the ranks leave after the trunk), --frames (streamed as the steps run), --embeddings-only (no samples), and
+  // --save-embeddings / --save-distogram (written as .npy files before the overflow check) keep f32 accumulators from the start.
   fl90::resetJobPvHacc();
-  fl90::PV_HACC_HOLD = mg::WORLD > 1 || !framesDir.empty() || embeddingsOnly;
+  fl90::PV_HACC_HOLD = mg::WORLD > 1 || !framesDir.empty() || embeddingsOnly || saveEmbeddings || saveDistogram;
   bool pvRedo = false; int pvRedone = 0;
   for (int gi = 0; gi < G; ++gi) {
     const bool lastGroup = gi + 1 == G;
