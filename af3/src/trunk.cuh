@@ -588,8 +588,9 @@ inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
   const bool fusedTri = blockedFused(n, C) && !(C <= 256 && fp8Tensor());
 #if LF_FOLD_FITS_V2
   const bool tmplChunked = (LF_TMPL_FEAT_CHUNK != 0);
-  const bool protenix16 = stays16 && tmplChunked && M.flag("trunk.dialect.protenixScores");
-  const bool mol116 = stays16 && tmplChunked && M.flag("trunk.dialect.pairMixer") && blockedFused(n, C);
+  const bool mixer = M.flag("trunk.dialect.pairMixer");
+  const bool protenix16 = stays16 && tmplChunked && !mixer && M.flag("trunk.dialect.protenixScores");
+  const bool mol116 = stays16 && tmplChunked && mixer && blockedFused(n, C);
   const double famPair = protenix16 ? PROTENIX2_STAY16_FIT_TIMES
                        : mol116 ? MOL1_STAY16_FIT_TIMES
                        : familyFitTimes();
