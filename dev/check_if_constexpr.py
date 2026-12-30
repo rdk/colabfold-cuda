@@ -31,8 +31,9 @@ PORTS = ("af2", "af3", "ef2", "bioemu2", "rfd4p", "msap", "mfold", "plm", "omm",
 
 def blank(text):
     """Comments, strings and character literals as spaces, so that every offset stays."""
+    # A spliced newline continues a line comment across physical source lines.
     pattern = (
-        r'//[^\n]*|/\*.*?\*/'
+        r'//(?:[^\n]*\\[ \t]*\r?\n)*[^\n]*|/\*.*?\*/'
         r'|R"([^\s()\\]{0,16})\(.*?\)\1"'
         r'|"(?:\\.|[^"\\\n])*"'
         r'|(?:(?<![0-9A-Za-z_])|\b(?:u8|[uUL]))\'(?:\\.|[^\'\\\n])+\''

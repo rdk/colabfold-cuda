@@ -548,16 +548,26 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
       const uint32_t sw = (uint32_t)(srow & 7);
       named_bar_sync(bar, 128);
       const int colB = 128 * b;
-      const bool gate = (p.qb != nullptr) && (colB >= 3 * C);
-      const uint32_t vsH = (p.vs != 1.f && colB >= 2 * C && colB < 3 * C) ? pack_h2(p.vs, p.vs) : 0u;
+      const bool gateB = (p.qb != nullptr) && (colB >= 3 * C);
+      const uint32_t vsHB = (p.vs != 1.f && colB >= 2 * C && colB < 3 * C) ? pack_h2(p.vs, p.vs) : 0u;
 #if LF_Q16_BYTES
-      const bool asE4 = (p.q8s != 0.f) && (colB < C || colB >= 3 * C);
+      const bool asE4B = (p.q8s != 0.f) && (colB < C || colB >= 3 * C);
 #else
-      const bool asE4 = false;
+      const bool asE4B = false;
 #endif
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         const int col0 = colB + 64 * h;
+        bool gate = gateB;
+        uint32_t vsH = vsHB;
+        bool asE4 = asE4B;
+        if constexpr ((C & 127) != 0) {
+          gate = (p.qb != nullptr) && (col0 >= 3 * C);
+          vsH = (p.vs != 1.f && col0 >= 2 * C && col0 < 3 * C) ? pack_h2(p.vs, p.vs) : 0u;
+#if LF_Q16_BYTES
+          asE4 = (p.q8s != 0.f) && (col0 < C || col0 >= 3 * C);
+#endif
+        }
         const int gateOff = col0 - 3 * C;
         uint8_t* sbuf = sStage + (cw * 2 + h) * STG_BUF;
         const uint32_t sb_u = smem_u32(sbuf);
@@ -615,7 +625,15 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
         uint8_t* sb0 = sStage + (cw * 2 + 0) * STG_BUF;
         uint8_t* sb1 = sStage + (cw * 2 + 1) * STG_BUF;
 #if LF_Q16_BYTES
-        if (asE4) {
+        if constexpr ((C & 127) != 0) {
+          const int c0 = colB, c1 = colB + 64;
+          const bool e0 = (p.q8s != 0.f) && (c0 < C || c0 >= 3 * C);
+          const bool e1 = (p.q8s != 0.f) && (c1 < C || c1 >= 3 * C);
+          if (e0) { tma_store_3d(&p.tm_vt, sb0, c0 < C ? c0 : (c0 + 3 * C), (int)wg0, 0); }
+          else    { tma_store_3d(&p.tm_o,  sb0, c0,                         (int)wg0, 0); }
+          if (e1) { tma_store_3d(&p.tm_vt, sb1, c1 < C ? c1 : (c1 + 3 * C), (int)wg0, 0); }
+          else    { tma_store_3d(&p.tm_o,  sb1, c1,                         (int)wg0, 0); }
+        } else if (asE4B) {
           const int c0 = colB < C ? colB : (colB + 3 * C);
           tma_store_3d(&p.tm_vt, sb0, c0,      (int)wg0, 0);
           tma_store_3d(&p.tm_vt, sb1, c0 + 64, (int)wg0, 0);
@@ -784,16 +802,23 @@ static void launchRS128One(int sms, const Params& p, cudaStream_t stream) {
 
 void launchF16RS128TU(int C, bool hacc, int sms, const Params& p, cudaStream_t stream) {
 #if LF_GINW16_RS320
-  if (C == 320 && !hacc) {
+  if (C == 320 && (!hacc || LF_GINW16_RS320_HACC)) {
     static const bool clOk320 = [] {
       int dev = 0, cl = 0;
       cudaGetDevice(&dev);
       cudaDeviceGetAttribute(&cl, cudaDevAttrClusterLaunch, dev);
       return cl != 0;
     }();
-    if (clOk320 && p.tiles >= 2) { launchRS128One<320, false, true>(sms, p, stream); }
-    else                         { launchRS128One<320, false, false>(sms, p, stream); }
+    if (!hacc) {
+      if (clOk320 && p.tiles >= 2) { launchRS128One<320, false, true>(sms, p, stream); }
+      else                         { launchRS128One<320, false, false>(sms, p, stream); }
+      return;
+    }
+#if LF_GINW16_RS320_HACC
+    if (clOk320 && p.tiles >= 2) { launchRS128One<320, true, true>(sms, p, stream); }
+    else                         { launchRS128One<320, true, false>(sms, p, stream); }
     return;
+#endif
   }
 #endif
   if (C != 384) {

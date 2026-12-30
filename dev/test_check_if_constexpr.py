@@ -23,6 +23,17 @@ class CheckIfConstexprTests(unittest.TestCase):
     def test_builtin_self_test_passes(self):
         self.assertFalse(self.mod.self_test())
 
+    def test_line_comments_continue_across_spliced_newlines(self):
+        loop = "for (int i = 0; i < 4; ++i) { f(); }"
+        for splice in ("\\\n", "\\\r\n", "\\ \t\n"):
+            with self.subTest(splice=splice):
+                # The apparent statement is still a comment. The loop is the body.
+                live = "if constexpr (A) // note " + splice + "  f();\n" + loop
+                self.assertEqual(self.mod.find(live), [3])
+                # Both apparent statements belong to one comment.
+                hidden = "// example " + splice + "if constexpr (A) " + splice + loop
+                self.assertEqual(self.mod.find(hidden), [])
+
     def test_macro_backslash_continuations_caught(self):
         cases = [
             "#define M() \\\n  if constexpr (A) \\\n    for (int i = 0; i < 4; ++i) { f(); }\n",

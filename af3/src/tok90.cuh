@@ -16,6 +16,28 @@ namespace tk90 {
 #ifndef LF_TOK_R400
 #define LF_TOK_R400 1                    // (with --approx at 385 to 400 tokens: tok90r400.cuh, one block an SM)
 #endif
+#ifndef LF_TOK_LONG_HACC
+#define LF_TOK_LONG_HACC 1
+#endif
+#include "chai_qkv_nogate.h"
+#if LF_CHAI_QKV_NOGATE
+inline bool qkvNoGateTakes(int n, int heads, size_t rows, int sms, bool approx, bool allowHacc) {
+  if (sms < 128 || rows != 5 || heads != 16 || n < 577) return false;
+  const int maxN = (LF_TOK_LONG_HACC && approx) ? 4096 : 1400;
+  if (!allowHacc || n > maxN) return false;
+  const int QT = (n + 63) / 64, last = (n - 1) % 64 + 1;
+  if (QT == 10) return true; // tok90_7wg600K (L=577..640)
+  if (QT == 13 || QT == 14 || QT == 15 || QT == 16) return true; // tok90_5s2qK (L=769..1024)
+  if (QT >= 19 && QT <= 22) {
+    return (last >= 48) || (QT == 20 || QT == 21 || (QT == 22 && !approx)); // tok90_5s3qK (L=1153..1408)
+  }
+  if (QT > 22 && QT <= 64) {
+    const int items5s3 = heads * ((QT + 2) / 3), waves5s3 = (items5s3 + sms - 1) / sms;
+    return (items5s3 * 100 >= waves5s3 * sms * 88); // tok90_5s3qK long
+  }
+  return false;
+}
+#endif
 #if defined(LF_AF3_MAIN_TU)
 inline LF_TLS bool TOK90_BIASPRE = false;
 inline LF_TLS float TOK90_E8 = 0.f;
@@ -145,6 +167,9 @@ struct Params {
   const half* qkvg = nullptr;
   int perH = 0, c6 = 0, rem = 0;
   bool approx = false;       // --approx: functional/algorithmic approximations (off by default)
+#if LF_CHAI_QKV_NOGATE
+  bool noGate = false;       // Chai-1 qkvOnly (3*Wd stride, literal zero gate -> exact sigmoid(0)=0.5)
+#endif
   unsigned* pvOvf = nullptr;
 };
 static_assert(offsetof(Params, qkvg) == 704 && sizeof(Params) == 768, "tk90::Params flat ABI");
@@ -5221,6 +5246,30 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
   half* Ys = qp32 + (size_t)warp * 16 * D;
   asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
   uint32_t outBad = 0u;
+#if LF_CHAI_QKV_NOGATE
+#pragma unroll
+  for (int et = 0; et < 6; ++et) {
+    const int e = et * 8 + tig * 2;
+    float g0x = 0.5f, g0y = 0.5f, g1x = 0.5f, g1y = 0.5f;
+    if (!p.noGate) {
+      const float2 a = __half22float2(__ldg(reinterpret_cast<const half2*>(gRow0 + e)));
+      const float2 b = __half22float2(__ldg(reinterpret_cast<const half2*>(gRow1 + e)));
+      auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
+      g0x = sg(a.x); g0y = sg(a.y); g1x = sg(b.x); g1y = sg(b.y);
+    }
+    float op0, op1, op2, op3; acc.load4(et, op0, op1, op2, op3);
+    if constexpr (E8) {
+      *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + g * D + e) = pack_e4m3x2(op0 * inv0 * g0x, op1 * inv0 * g0y);
+      *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * g1x, op3 * inv1 * g1y);
+      continue;
+    }
+    const half2 h0 = __floats2half2_rn(op0 * inv0 * g0x, op1 * inv0 * g0y);
+    const half2 h1 = __floats2half2_rn(op2 * inv1 * g1x, op3 * inv1 * g1y);
+    tokCheckOutH2<PV_HACC || APPROX>(asU32(h0), asU32(h1), i0, i1, n, outBad);
+    *reinterpret_cast<half2*>(Ys + g * D + e) = h0;
+    *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = h1;
+  }
+#else
 #pragma unroll
   for (int et = 0; et < 6; ++et) {
     const int e = et * 8 + tig * 2;
@@ -5239,6 +5288,7 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
     *reinterpret_cast<half2*>(Ys + g * D + e) = h0;
     *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = h1;
   }
+#endif
   tokFlushOutH2<!E8 && (PV_HACC || APPROX)>(outBad, p.pvOvf);
   __syncwarp();
   if constexpr (E8) {
@@ -6488,14 +6538,19 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
         tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mq32, kvFull + ks, 2 * Wd + h * D, t * BK, 0);
         advK();
       }
-      barWait(kvEmpty + ks, kph ^ 1u);
-      barExpect(g0Full, L::KV_TX);
-      tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mg, g0Full, 3 * Wd + h * D, qt0 * BQ, 0);
-      advK();
-      if (hasQ1) {
+#if LF_CHAI_QKV_NOGATE
+      if (!p.noGate)
+#endif
+      {
         barWait(kvEmpty + ks, kph ^ 1u);
-        barExpect(g1Full, L::KV_TX);
-        tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mg, g1Full, 3 * Wd + h * D, qt1 * BQ, 0);
+        barExpect(g0Full, L::KV_TX);
+        tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mg, g0Full, 3 * Wd + h * D, qt0 * BQ, 0);
+        advK();
+        if (hasQ1) {
+          barWait(kvEmpty + ks, kph ^ 1u);
+          barExpect(g1Full, L::KV_TX);
+          tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mg, g1Full, 3 * Wd + h * D, qt1 * BQ, 0);
+        }
       }
     }
     return;
@@ -6748,6 +6803,30 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
     const float invNum = E8 ? p.e8 : 1.f;
     const float inv0 = invNum / l0, inv1 = invNum / l1;
     uint32_t outBad = 0u;
+#if LF_CHAI_QKV_NOGATE
+#pragma unroll
+    for (int et = 0; et < 6; ++et) {
+      const int e = et * 8 + tig * 2;
+      float g0x = 0.5f, g0y = 0.5f, g1x = 0.5f, g1y = 0.5f;
+      if (!p.noGate) {
+        const float2 a = __half22float2(*reinterpret_cast<const half2*>(Gs + ql * D + e));
+        const float2 b = __half22float2(*reinterpret_cast<const half2*>(Gs + (ql + 8) * D + e));
+        auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
+        g0x = sg(a.x); g0y = sg(a.y); g1x = sg(b.x); g1y = sg(b.y);
+      }
+      float op0, op1, op2, op3; acc.load4(et, op0, op1, op2, op3);
+      if constexpr (E8) {
+        *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + g * D + e) = pack_e4m3x2(op0 * inv0 * g0x, op1 * inv0 * g0y);
+        *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * g1x, op3 * inv1 * g1y);
+        continue;
+      }
+      const half2 h0 = __floats2half2_rn(op0 * inv0 * g0x, op1 * inv0 * g0y);
+      const half2 h1 = __floats2half2_rn(op2 * inv1 * g1x, op3 * inv1 * g1y);
+      tokCheckOutH2<PV_HACC || APPROX>(asU32(h0), asU32(h1), i0, i1, n, outBad);
+      *reinterpret_cast<half2*>(Ys + g * D + e) = h0;
+      *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = h1;
+    }
+#else
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
       const int e = et * 8 + tig * 2;
@@ -6766,6 +6845,7 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
       *reinterpret_cast<half2*>(Ys + g * D + e) = h0;
       *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = h1;
     }
+#endif
     tokFlushOutH2<!E8 && (PV_HACC || APPROX)>(outBad, p.pvOvf);
     __syncwarp();
     if constexpr (E8) {
@@ -6790,16 +6870,28 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
   const int gs0 = cks; advCK();
   const int gs1 = cks;
   if (tqA == 0) {
+#if LF_CHAI_QKV_NOGATE
+    if (!p.noGate) barWait(g0Full, 0);
+#else
     barWait(g0Full, 0);
+#endif
     writeOut(sA, qt0 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs0 * L::KV_SLOT + sA * KV_B), acc0, peaks0, l0a, l1a);
   } else if (hasQ1) {
+#if LF_CHAI_QKV_NOGATE
+    if (!p.noGate) barWait(g1Full, 0);
+#else
     barWait(g1Full, 0);
+#endif
     writeOut(sA, qt1 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs1 * L::KV_SLOT + sA * KV_B), acc0, peaks0, l0a, l1a);
   }
   if (tqB == 0) {
     writeOut(sB, qt0 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs0 * L::KV_SLOT + sB * KV_B), acc1, peaks1, l0b, l1b);
   } else if (hasQ1) {
+#if LF_CHAI_QKV_NOGATE
+    if (tqA == 0 && !p.noGate) barWait(g1Full, 0);
+#else
     if (tqA == 0) barWait(g1Full, 0);
+#endif
     writeOut(sB, qt1 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs1 * L::KV_SLOT + sB * KV_B), acc1, peaks1, l0b, l1b);
   }
 #endif
@@ -6954,9 +7046,14 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
         tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mg, gBar, 3 * Wd + h * D, qt * BQ, 0);
         advK();
       };
-      ldG(qt0, g0Full);
-      ldG(qt0 + 1, g1Full);
-      if (hasQ2) ldG(qt0 + 2, g2Full);
+#if LF_CHAI_QKV_NOGATE
+      if (!p.noGate)
+#endif
+      {
+        ldG(qt0, g0Full);
+        ldG(qt0 + 1, g1Full);
+        if (hasQ2) ldG(qt0 + 2, g2Full);
+      }
     }
     return;
   }
@@ -7211,6 +7308,30 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
     const float invNum = E8 ? p.e8 : 1.f;
     const float inv0 = invNum / l0, inv1 = invNum / l1;
     uint32_t outBad = 0u;
+#if LF_CHAI_QKV_NOGATE
+#pragma unroll
+    for (int et = 0; et < 6; ++et) {
+      const int e = et * 8 + tig * 2;
+      float g0x = 0.5f, g0y = 0.5f, g1x = 0.5f, g1y = 0.5f;
+      if (!p.noGate) {
+        const float2 a = __half22float2(*reinterpret_cast<const half2*>(Gs + ql * D + e));
+        const float2 b = __half22float2(*reinterpret_cast<const half2*>(Gs + (ql + 8) * D + e));
+        auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
+        g0x = sg(a.x); g0y = sg(a.y); g1x = sg(b.x); g1y = sg(b.y);
+      }
+      float op0, op1, op2, op3; acc.load4(et, op0, op1, op2, op3);
+      if constexpr (E8) {
+        *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + g * D + e) = pack_e4m3x2(op0 * inv0 * g0x, op1 * inv0 * g0y);
+        *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * g1x, op3 * inv1 * g1y);
+        continue;
+      }
+      const half2 h0 = __floats2half2_rn(op0 * inv0 * g0x, op1 * inv0 * g0y);
+      const half2 h1 = __floats2half2_rn(op2 * inv1 * g1x, op3 * inv1 * g1y);
+      tokCheckOutH2<PV_HACC || APPROX>(asU32(h0), asU32(h1), i0, i1, n, outBad);
+      *reinterpret_cast<half2*>(Ys + g * D + e) = h0;
+      *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = h1;
+    }
+#else
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
       const int e = et * 8 + tig * 2;
@@ -7229,6 +7350,7 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
       *reinterpret_cast<half2*>(Ys + g * D + e) = h0;
       *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = h1;
     }
+#endif
     tokFlushOutH2<!E8 && (PV_HACC || APPROX)>(outBad, p.pvOvf);
     __syncwarp();
     if constexpr (E8) {
@@ -7253,12 +7375,24 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
   const int gs0 = cks; advCK();
   const int gs1 = cks; advCK();
   const int gs2 = cks;
+#if LF_CHAI_QKV_NOGATE
+  if (!p.noGate) barWait(g0Full, 0);
+#else
   barWait(g0Full, 0);
+#endif
   writeOut(qt0 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs0 * L::KV_SLOT + wg * KV_B), acc0, peaks0, l0_0, l1_0);
+#if LF_CHAI_QKV_NOGATE
+  if (!p.noGate) barWait(g1Full, 0);
+#else
   barWait(g1Full, 0);
+#endif
   writeOut((qt0 + 1) * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs1 * L::KV_SLOT + wg * KV_B), acc1, peaks1, l0_1, l1_1);
   if (hasQ2) {
+#if LF_CHAI_QKV_NOGATE
+    if (!p.noGate) barWait(g2Full, 0);
+#else
     barWait(g2Full, 0);
+#endif
     writeOut((qt0 + 2) * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs2 * L::KV_SLOT + wg * KV_B), acc2, peaks2, l0_2, l1_2);
   }
 #endif
@@ -9439,6 +9573,9 @@ static inline void tok2x2DispatchE8(float e8, F&& f) {
 #endif
 }
 
+#if LF_CHAI_QKV_NOGATE
+template <bool QKV = false>
+#endif
 #if defined(LF_TOK90_TU)
 static inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
 #else
@@ -9477,7 +9614,12 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   }
 #endif
   Params p{};
+#if LF_CHAI_QKV_NOGATE
+  const uint64_t pitch = (QKV ? 3 : 4) * W;
+  p.noGate = QKV;
+#else
   const uint64_t pitch = 4 * W;
+#endif
   const std::array<uint64_t, 3> dims = { pitch, (uint64_t)n, rows };
   const std::array<uint64_t, 2> strides = { pitch * 2, n * pitch * 2 };
   p.mq32 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, tokKvL2p(n));
@@ -10019,8 +10161,13 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
 }
 
 #if !defined(LF_TOK90_SPLIT_VT8) && !defined(LF_TOK90_SPLIT_E8)
+#if defined(LF_TOK90_TU)
+template <bool QKV = false>
+static inline void run(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
+#else
 template <bool QKV = false>
 inline void run(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
+#endif
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const bool tokR2 = true;
   static const bool tokR3 = true;
@@ -10034,6 +10181,21 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
     if (tok2x2 && sms >= 114 && rows == 5 && heads == 16 && (n >= 577 || (n >= ((LF_TOK_R400 && TOK90_V512 && sms >= 132) ? 401 : 385) && n <= 448 && tok6wg > 0 && tok6wg400)))
       return run2x2(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
   }
+#if LF_CHAI_QKV_NOGATE
+  if constexpr (QKV) {
+#if defined(LF_TOK90_TU)
+    const bool allowH = TOK90_ALLOW_HACC;
+#elif defined(LF_EF2_BUILD)
+    const bool allowH = false;
+#else
+    const bool allowH = !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#endif
+    if (!TOK90_VT8 && TOK90_E8 == 0.f &&
+        qkvNoGateTakes(n, heads, rows, sms, tokApproxOn(), allowH)) {
+      return run2x2<true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+    }
+  }
+#endif
   if (TOK90_BIAS_E8) {
     fprintf(stderr, "tok90: E4M3 bias reached FP16-only fallback (rows=%zu n=%d heads=%d qkv=%d)\n", rows, n, heads, (int)QKV);
     lfExit(1);

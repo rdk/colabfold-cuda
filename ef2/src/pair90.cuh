@@ -15,7 +15,7 @@
 // Eliminates the intermediate bf16 pair write+read (2 GB/block at L=1400) and Col goutw90K launches;
 // matches goutw90K + transIn90SRK bit-for-bit.
 #ifndef LF_PAIR_GOUT_TRANS_256
-#define LF_PAIR_GOUT_TRANS_256 0
+#define LF_PAIR_GOUT_TRANS_256 1
 #endif
 #include "triin90.cuh"
 #include "trioutin16.h"
@@ -1631,7 +1631,7 @@ inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF
 #if LF_TRANS256_HACC && defined(LF_AF3_MAIN_TU)
       // cf-af3 passes !last16 in allowF8. A Chai-1 FP8 job also runs
       // confidence in 16 bits, so check the precision of the whole job.
-      if (allowF8 && !fp8Asked90() && lfmath::allowApprox() && fl90::trunkHacc16() && fl90::pvOvfSlot()) {
+      if (TRANS256_MODEL && allowF8 && !fp8Asked90() && lfmath::allowApprox() && fl90::trunkHacc16() && fl90::pvOvfSlot()) {
         // tw.w1 holds two [TI, CZ] planes. TMA lays the two 64-row slices
         // consecutively in shared memory, exactly where WGMMA expects them.
         const CUtensorMap halves = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, tw.w1, {(uint64_t)CZ, (uint64_t)TI, 2},

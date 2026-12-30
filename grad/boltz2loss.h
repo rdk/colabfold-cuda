@@ -1033,17 +1033,25 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
                                const std::vector<double>& gm, double sigma, const DiffusionWeights& W,
                                std::vector<double>* dx, double scale = 1,
                                const std::function<double(double, std::vector<double>*)>& smoothLddt = {}) {
-  const of3::Layout& L = *B.L;
   Diffusion D;
+  if (!B.L || B.L->n <= 0 || B.L->dense <= 0) {
+    if (B.L && B.L->n == 0 && B.L->dense > 0) {
+      D.lddt = smoothLddt ? smoothLddt(scale, dx) : 1.0;
+      D.total = D.lddt;
+    }
+    return D;
+  }
+  const of3::Layout& L = *B.L;
   const size_t A = L.atoms();
+  const size_t nValid = std::min({A, L.exists.size(), gm.size(), x.size() / 3, xt.size() / 3});
   const double lw = (sigma * sigma + W.sigmaData * W.sigmaData) / ((sigma * W.sigmaData) * (sigma * W.sigmaData));
-  std::vector<double> wa(A, 0);
+  std::vector<double> wa(nValid, 0);
   std::vector<size_t> live;
-  live.reserve(A);
+  live.reserve(nValid);
   double sw = 0;
-  for (size_t i = 0; i < A; ++i) {
+  for (size_t i = 0; i < nValid; ++i) {
     if (!L.exists[i] || !(gm[i] > 0)) continue;
-    const int tk = (int)(i / L.dense);
+    const int tk = (int)(i / (size_t)L.dense);
     wa[i] = 1 + W.dna * L.dna[tk] + W.rna * L.rna[tk] + W.ligand * L.ligand[tk];
     sw += wa[i];
     live.push_back(i);
@@ -1057,7 +1065,7 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
         double al = tr[p]; for (int c = 0; c < 3; ++c) al += R[p][c] * xt[i * 3 + c];
         const double e = x[i * 3 + p] - al;
         D.mse += wa[i] * e * e / den;
-        if (dx) (*dx)[i * 3 + p] += scale * W.mse * lw * 2 * wa[i] * e / den;
+        if (dx && i * 3 + (size_t)p < dx->size()) (*dx)[i * 3 + p] += scale * W.mse * lw * 2 * wa[i] * e / den;
       }
   }
   if (smoothLddt) D.lddt = smoothLddt(scale, dx);
@@ -1125,7 +1133,8 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
       if (dx) for (const auto& lt : terms)
         for (int p = 0; p < 3; ++p) {
           const double g = lt.u[p] / denLddt;
-          (*dx)[lt.l * 3 + (size_t)p] += g; (*dx)[lt.m * 3 + (size_t)p] -= g;
+          if (lt.l * 3 + (size_t)p < dx->size()) (*dx)[lt.l * 3 + (size_t)p] += g;
+          if (lt.m * 3 + (size_t)p < dx->size()) (*dx)[lt.m * 3 + (size_t)p] -= g;
         }
     } else {
       // Exact 15.0625 A (241/16) voxels: +-1 cells cover 15.0 A (protein/ligand) and +-2 cells cover 30.125 > 30.0 A (nucleotide).
@@ -1342,10 +1351,10 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
 
       if (wantDx && cnt > 0) {
         // L1-resident SoA scatter fusing 4-wide pipelined `/ denLddt` with exact (a, b) accumulation order.
-        std::vector<double> dx0(M), dx1(M), dx2(M);
+        std::vector<double> dx0(M, 0.0), dx1(M, 0.0), dx2(M, 0.0);
         for (size_t a = 0; a < M; ++a) {
           const size_t l3 = live[a] * 3;
-          dx0[a] = (*dx)[l3]; dx1[a] = (*dx)[l3 + 1]; dx2[a] = (*dx)[l3 + 2];
+          if (l3 + 2 < dx->size()) { dx0[a] = (*dx)[l3]; dx1[a] = (*dx)[l3 + 1]; dx2[a] = (*dx)[l3 + 2]; }
         }
         auto scatter = [&](int coord) {
           double* __restrict__ dxa = (coord == 0) ? dx0.data() : (coord == 1) ? dx1.data() : dx2.data();
@@ -1386,7 +1395,7 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
         });
         for (size_t a = 0; a < M; ++a) {
           const size_t l3 = live[a] * 3;
-          (*dx)[l3] = dx0[a]; (*dx)[l3 + 1] = dx1[a]; (*dx)[l3 + 2] = dx2[a];
+          if (l3 + 2 < dx->size()) { (*dx)[l3] = dx0[a]; (*dx)[l3 + 1] = dx1[a]; (*dx)[l3 + 2] = dx2[a]; }
         }
       }
 
@@ -1417,19 +1426,25 @@ inline int edgeBin(double v, double lo, double hi, int K) {      // (v > linspac
 template <class R> inline double distogramLoss(const Layout& B, const std::vector<double>& xt, const std::vector<double>& gm,
                                                 const R* logits, int K, double scale, double* g) {
   const int n = B.n;
-  std::vector<char> ok((size_t)std::max(0, n), 0);
+  if (n <= 0 || K <= 0) return 0.0;
+  const size_t xtAtoms = xt.size() / 3;
+  std::vector<char> ok((size_t)n, 0);
   std::vector<int> okIdx;
-  okIdx.reserve((size_t)std::max(0, n));
+  okIdx.reserve((size_t)n);
   std::vector<double> rx, ry, rz;
-  rx.reserve((size_t)std::max(0, n));
-  ry.reserve((size_t)std::max(0, n));
-  rz.reserve((size_t)std::max(0, n));
+  rx.reserve((size_t)n);
+  ry.reserve((size_t)n);
+  rz.reserve((size_t)n);
   for (int t = 0; t < n; ++t) {
-    if (B.rep[t] >= 0 && gm[B.rep[t]] > 0) {
+    if ((size_t)t >= B.rep.size()) break;
+    const int r = B.rep[(size_t)t];
+    if (r >= 0 && (size_t)r < gm.size() && gm[(size_t)r] > 0 && (size_t)r < xtAtoms) {
+      const size_t r3 = (size_t)r * 3;
+      const double tx = xt[r3], ty = xt[r3 + 1], tz = xt[r3 + 2];
+      if (!std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz)) continue;
       ok[(size_t)t] = 1;
       okIdx.push_back(t);
-      const size_t r3 = (size_t)B.rep[t] * 3;
-      rx.push_back(xt[r3]); ry.push_back(xt[r3 + 1]); rz.push_back(xt[r3 + 2]);
+      rx.push_back(tx); ry.push_back(ty); rz.push_back(tz);
     }
   }
   const size_t nOk = okIdx.size();
@@ -1474,16 +1489,18 @@ template <class R> inline double distogramLoss(const Layout& B, const std::vecto
 template <class R> inline double plddtLoss(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
                                             const std::vector<double>& gm, const R* logits, int K, size_t stride,
                                             double scale, double* g) {
-  const of3::Layout& L = *B.L;
   const int n = B.n;
-  if (n <= 0) return 0.0;
+  if (!B.L || n <= 0 || K <= 0) return 0.0;
+  const of3::Layout& L = *B.L;
+  const size_t atomLim = std::min({gm.size(), x.size() / 3, xt.size() / 3});
   std::vector<std::pair<int, bool>> rset;
   rset.reserve((size_t)n);
   bool anyNuc = false;
   bool gridSafe = true;
   for (int t = 0; t < n; ++t) {
-    if (B.polymer[t] && B.center[t] >= 0 && gm[B.center[t]] > 0) {
-      const int m = B.center[t];
+    if ((size_t)t < B.polymer.size() && (size_t)t < B.center.size() && B.polymer[(size_t)t] &&
+        B.center[(size_t)t] >= 0 && (size_t)B.center[(size_t)t] < atomLim && gm[(size_t)B.center[(size_t)t]] > 0) {
+      const int m = B.center[(size_t)t];
       const bool nuc = L.nucleotide(t);
       if (nuc) anyNuc = true;
       rset.push_back({m, nuc});
@@ -1497,8 +1514,9 @@ template <class R> inline double plddtLoss(const Layout& B, const std::vector<do
   std::vector<int> bin((size_t)n, -1);
   if (!rset.empty()) {
     for (int t = 0; t < n && gridSafe; ++t) {
-      const int l = B.rep[t];
-      if (l >= 0 && gm[l] > 0) {
+      if ((size_t)t >= B.rep.size()) break;
+      const int l = B.rep[(size_t)t];
+      if (l >= 0 && (size_t)l < atomLim && gm[(size_t)l] > 0) {
         const double tx = xt[(size_t)l * 3], ty = xt[(size_t)l * 3 + 1], tz = xt[(size_t)l * 3 + 2];
         if (std::isfinite(tx) && std::isfinite(ty) && std::isfinite(tz)) {
           if (!(std::fabs(tx) < 1e13 && std::fabs(ty) < 1e13 && std::fabs(tz) < 1e13)) gridSafe = false;
@@ -1509,8 +1527,9 @@ template <class R> inline double plddtLoss(const Layout& B, const std::vector<do
     if (!gridSafe || rset.size() < 48) {
       of3::parallelLossRows((size_t)n, [&](size_t t0, size_t t1) {
         for (int t = (int)t0; t < (int)t1; ++t) {
-          const int l = B.rep[t];
-          if (l < 0 || !(gm[l] > 0)) continue;
+          if ((size_t)t >= B.rep.size()) continue;
+          const int l = B.rep[(size_t)t];
+          if (l < 0 || (size_t)l >= atomLim || !(gm[(size_t)l] > 0)) continue;
           int q4 = 0, cntI = 0;
           for (auto [m, nuc] : rset) {
             if (m == l) continue;
@@ -1723,8 +1742,9 @@ template <class R> inline double plddtLoss(const Layout& B, const std::vector<do
 
       of3::parallelLossRows((size_t)n, [&](size_t t0, size_t t1) {
         for (int t = (int)t0; t < (int)t1; ++t) {
-          const int l = B.rep[t];
-          if (l < 0 || !(gm[l] > 0)) continue;
+          if ((size_t)t >= B.rep.size()) continue;
+          const int l = B.rep[(size_t)t];
+          if (l < 0 || (size_t)l >= atomLim || !(gm[(size_t)l] > 0)) continue;
           const size_t l3 = (size_t)l * 3;
           const double tx = xt[l3], ty = xt[l3 + 1], tz = xt[l3 + 2];
           if (!std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz)) continue;
@@ -1813,17 +1833,21 @@ inline int errBin(double e, int K) {
 template <class R> inline double pdeLoss(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
                                           const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
   const int n = B.n;
-  std::vector<char> ok((size_t)std::max(0, n), 0);
+  if (n <= 0 || K <= 0) return 0.0;
+  const size_t atomLim = std::min({gm.size(), x.size() / 3, xt.size() / 3});
+  std::vector<char> ok((size_t)n, 0);
   std::vector<int> okIdx;
-  okIdx.reserve((size_t)std::max(0, n));
+  okIdx.reserve((size_t)n);
   std::vector<double> tx, ty, tz, px, py, pz;
-  tx.reserve((size_t)std::max(0, n)); ty.reserve((size_t)std::max(0, n)); tz.reserve((size_t)std::max(0, n));
-  px.reserve((size_t)std::max(0, n)); py.reserve((size_t)std::max(0, n)); pz.reserve((size_t)std::max(0, n));
+  tx.reserve((size_t)n); ty.reserve((size_t)n); tz.reserve((size_t)n);
+  px.reserve((size_t)n); py.reserve((size_t)n); pz.reserve((size_t)n);
   for (int t = 0; t < n; ++t) {
-    if (B.rep[t] >= 0 && gm[B.rep[t]] > 0) {
+    if ((size_t)t >= B.rep.size()) break;
+    const int r = B.rep[(size_t)t];
+    if (r >= 0 && (size_t)r < atomLim && gm[(size_t)r] > 0) {
       ok[(size_t)t] = 1;
       okIdx.push_back(t);
-      const size_t r3 = (size_t)B.rep[t] * 3;
+      const size_t r3 = (size_t)r * 3;
       tx.push_back(xt[r3]); ty.push_back(xt[r3 + 1]); tz.push_back(xt[r3 + 2]);
       px.push_back(x[r3]);  py.push_back(x[r3 + 1]);  pz.push_back(x[r3 + 2]);
     }
@@ -1860,9 +1884,11 @@ template <class R> inline double pdeLoss(const Layout& B, const std::vector<doub
 
 // compute_collinear_mask: the arms b - a and b - c
 inline bool notCollinear(const std::vector<double>& x, const std::array<int, 3>& f) {
-  if (f[0] < 0 || f[1] < 0 || f[2] < 0) return false;
+  const size_t xAtoms = x.size() / 3;
+  if (f[0] < 0 || f[1] < 0 || f[2] < 0 ||
+      (size_t)f[0] >= xAtoms || (size_t)f[1] >= xAtoms || (size_t)f[2] >= xAtoms) return false;
   double v1[3], v2[3], n1 = 0, n2 = 0;
-  for (int p = 0; p < 3; ++p) { v1[p] = x[f[1] * 3 + p] - x[f[0] * 3 + p]; v2[p] = x[f[1] * 3 + p] - x[f[2] * 3 + p]; n1 += v1[p] * v1[p]; n2 += v2[p] * v2[p]; }
+  for (int p = 0; p < 3; ++p) { v1[p] = x[(size_t)f[1] * 3 + (size_t)p] - x[(size_t)f[0] * 3 + (size_t)p]; v2[p] = x[(size_t)f[1] * 3 + (size_t)p] - x[(size_t)f[2] * 3 + (size_t)p]; n1 += v1[p] * v1[p]; n2 += v2[p] * v2[p]; }
   n1 = std::sqrt(n1); n2 = std::sqrt(n2);
   double c = 0; for (int p = 0; p < 3; ++p) c += v1[p] / (n1 + 1e-6) * v2[p] / (n2 + 1e-6);
   return std::fabs(c) < 0.9063 && n1 > 1e-2 && n2 > 1e-2;
@@ -1879,40 +1905,56 @@ inline void frames(const Layout& B, const std::vector<double>& x, const std::vec
                    std::vector<std::array<int, 3>>& f, std::vector<char>& collinearOk) {
   const int n = B.n;
   f = B.frame;
-  auto finiteXYZ = [&](int a) {
-    return std::isfinite(x[(size_t)a * 3]) && std::isfinite(x[(size_t)a * 3 + 1]) && std::isfinite(x[(size_t)a * 3 + 2]);
+  if (n <= 0) { collinearOk.clear(); return; }
+  if ((int)f.size() < n) f.resize((size_t)n, {-1, -1, -1});
+  const size_t xAtoms = x.size() / 3;
+  auto inBounds = [&](int a) {
+    return a >= 0 && (size_t)a < gm.size() && (size_t)a < xAtoms;
   };
-  for (const auto& atoms : B.chains) {
-    const size_t k = atoms.size();
-    if (k < 3) continue;
-    for (size_t r = 0; r < k; ++r) {
-      if (!(gm[atoms[r]] > 0) || !finiteXYZ(atoms[r])) {
-        f[atoms[r] / B.dense] = {atoms[r], atoms[r], atoms[r]};
-        continue;
-      }
-      // O(k) top-2 distinct-neighbour selection with index tie-break matching std::stable_sort on (ds, s).
-      std::pair<double, int> top0{INFINITY, INT32_MAX}, top1 = top0;
-      for (size_t s = 0; s < k; ++s) {
-        if (s == r) continue;
-        double ds = INFINITY;
-        if (gm[atoms[s]] > 0 && finiteXYZ(atoms[s])) {
-          const double v = dist(x, (size_t)atoms[r], (size_t)atoms[s]);
-          if (std::isfinite(v)) ds = v;
+  auto finiteXYZ = [&](int a) {
+    return inBounds(a) && std::isfinite(x[(size_t)a * 3]) && std::isfinite(x[(size_t)a * 3 + 1]) && std::isfinite(x[(size_t)a * 3 + 2]);
+  };
+  if (B.dense > 0) {
+    for (const auto& atoms : B.chains) {
+      const size_t k = atoms.size();
+      if (k < 3) continue;
+      for (size_t r = 0; r < k; ++r) {
+        const int ar = atoms[r];
+        if (ar < 0) continue;
+        const int tk = ar / B.dense;
+        if (tk < 0 || tk >= n) continue;
+        if (!inBounds(ar) || !(gm[(size_t)ar] > 0) || !finiteXYZ(ar)) {
+          f[(size_t)tk] = {ar, ar, ar};
+          continue;
         }
-        const std::pair<double, int> cur{ds, (int)s};
-        if (cur < top0) { top1 = top0; top0 = cur; }
-        else if (cur < top1) { top1 = cur; }
+        // O(k) top-2 distinct-neighbour selection with index tie-break matching std::stable_sort on (ds, s).
+        std::pair<double, int> top0{INFINITY, INT32_MAX}, top1 = top0;
+        for (size_t s = 0; s < k; ++s) {
+          if (s == r) continue;
+          double ds = INFINITY;
+          if (inBounds(atoms[s]) && gm[(size_t)atoms[s]] > 0 && finiteXYZ(atoms[s])) {
+            const double v = dist(x, (size_t)ar, (size_t)atoms[s]);
+            if (std::isfinite(v)) ds = v;
+          }
+          const std::pair<double, int> cur{ds, (int)s};
+          if (cur < top0) { top1 = top0; top0 = cur; }
+          else if (cur < top1) { top1 = cur; }
+        }
+        f[(size_t)tk] = {atoms[(size_t)top0.second], ar, atoms[(size_t)top1.second]};
       }
-      f[atoms[r] / B.dense] = {atoms[(size_t)top0.second], atoms[r], atoms[(size_t)top1.second]};
     }
   }
-  collinearOk.assign((size_t)std::max(0, n), 0);
+  collinearOk.assign((size_t)n, 0);
   for (int t = 0; t < n; ++t) collinearOk[(size_t)t] = notCollinear(x, f[(size_t)t]);
 }
 
 // express_coordinate_in_frame: b_j - b_i in frame i's basis
 inline void inFrame(const std::vector<double>& x, const std::array<int, 3>& fi, int bj, double out[3]) {
-  if (fi[0] < 0 || fi[1] < 0 || fi[2] < 0 || bj < 0) { out[0] = out[1] = out[2] = 0; return; }
+  const size_t xAtoms = x.size() / 3;
+  if (fi[0] < 0 || fi[1] < 0 || fi[2] < 0 || bj < 0 ||
+      (size_t)fi[0] >= xAtoms || (size_t)fi[1] >= xAtoms || (size_t)fi[2] >= xAtoms || (size_t)bj >= xAtoms) {
+    out[0] = out[1] = out[2] = 0; return;
+  }
   const auto basis = detail::B2FrameBasis::make(x, fi);
   basis.apply(x, bj, out);
 }
@@ -1921,24 +1963,32 @@ inline void inFrame(const std::vector<double>& x, const std::array<int, 3>& fi, 
 template <class R> inline double paeLoss(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
                                           const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
   const int n = B.n;
+  if (!B.L || n <= 0 || K <= 0) return 0.0;
   std::vector<std::array<int, 3>> fp, fg; std::vector<char> cp, cg;
   frames(B, x, gm, fp, cp); frames(B, xt, gm, fg, cg);
-  std::vector<char> rowOk((size_t)std::max(0, n), 0);
+  const size_t xtAtoms = xt.size() / 3, xAtoms = x.size() / 3;
+  auto gmOk = [&](int a) { return a >= 0 && (size_t)a < gm.size() && gm[(size_t)a] > 0; };
+  auto validG = [&](int a) { return a >= 0 && (size_t)a < xtAtoms; };
+  auto validP = [&](int a) { return a >= 0 && (size_t)a < xAtoms; };
+  std::vector<char> rowOk((size_t)n, 0);
   std::vector<int> tjIdx;
-  tjIdx.reserve((size_t)std::max(0, n));
+  tjIdx.reserve((size_t)n);
   std::vector<double> tgx, tgy, tgz, tpx, tpy, tpz;
-  tgx.reserve((size_t)std::max(0, n)); tgy.reserve((size_t)std::max(0, n)); tgz.reserve((size_t)std::max(0, n));
-  tpx.reserve((size_t)std::max(0, n)); tpy.reserve((size_t)std::max(0, n)); tpz.reserve((size_t)std::max(0, n));
+  tgx.reserve((size_t)n); tgy.reserve((size_t)n); tgz.reserve((size_t)n);
+  tpx.reserve((size_t)n); tpy.reserve((size_t)n); tpz.reserve((size_t)n);
   int nRowOk = 0;
   for (int t = 0; t < n; ++t) {
-    const bool found = B.L->ligand[t] ? B.ligandChain[t] >= 0 : B.hasFrame[t];
-    const bool valid = fg[t][0] >= 0 && fg[t][1] >= 0 && fg[t][2] >= 0 && fp[t][0] >= 0 && fp[t][1] >= 0 && fp[t][2] >= 0;
-    const bool fOk = found && valid && gm[fg[t][0]] > 0 && gm[fg[t][1]] > 0 && gm[fg[t][2]] > 0 && cg[t];
-    rowOk[(size_t)t] = fOk && cg[t] && cp[t];
+    const bool isLig = (size_t)t < B.L->ligand.size() && B.L->ligand[(size_t)t];
+    const bool found = isLig ? ((size_t)t < B.ligandChain.size() && B.ligandChain[(size_t)t] >= 0)
+                             : ((size_t)t < B.hasFrame.size() && B.hasFrame[(size_t)t]);
+    const bool valid = validG(fg[(size_t)t][0]) && validG(fg[(size_t)t][1]) && validG(fg[(size_t)t][2]) &&
+                       validP(fp[(size_t)t][0]) && validP(fp[(size_t)t][1]) && validP(fp[(size_t)t][2]);
+    const bool fOk = found && valid && gmOk(fg[(size_t)t][0]) && gmOk(fg[(size_t)t][1]) && gmOk(fg[(size_t)t][2]) && cg[(size_t)t];
+    rowOk[(size_t)t] = fOk && cg[(size_t)t] && cp[(size_t)t];
     if (rowOk[(size_t)t]) ++nRowOk;
-    if (fg[t][1] >= 0 && fp[t][1] >= 0 && gm[fg[t][1]] > 0) {
+    if (validG(fg[(size_t)t][1]) && validP(fp[(size_t)t][1]) && gmOk(fg[(size_t)t][1])) {
       tjIdx.push_back(t);
-      const size_t g3 = (size_t)fg[t][1] * 3, p3 = (size_t)fp[t][1] * 3;
+      const size_t g3 = (size_t)fg[(size_t)t][1] * 3, p3 = (size_t)fp[(size_t)t][1] * 3;
       tgx.push_back(xt[g3]); tgy.push_back(xt[g3 + 1]); tgz.push_back(xt[g3 + 2]);
       tpx.push_back(x[p3]);  tpy.push_back(x[p3 + 1]);  tpz.push_back(x[p3 + 2]);
     }
@@ -1980,11 +2030,13 @@ template <class R> inline double paeLoss(const Layout& B, const std::vector<doub
 
 template <class R> inline double resolvedLoss(const Layout& B, const std::vector<double>& gm, const R* logits, size_t stride,
                                                double scale, double* g) {
+  if (B.n <= 0) return 0.0;
   const double den = 1e-7 + B.n;
   const double sc = scale / den;
   double sum = 0;
   for (int t = 0; t < B.n; ++t) {
-    const bool res = B.rep[t] >= 0 && gm[B.rep[t]] > 0;
+    const bool res = (size_t)t < B.rep.size() && B.rep[(size_t)t] >= 0 &&
+                     (size_t)B.rep[(size_t)t] < gm.size() && gm[(size_t)B.rep[(size_t)t]] > 0;
     sum += detail::crossEntropyFast(logits + (size_t)t * stride, 2, res ? 0 : 1, sc, g ? g + (size_t)t * stride : nullptr);
   }
   return sum / den;
@@ -1994,15 +2046,20 @@ template <class R> inline double resolvedLoss(const Layout& B, const std::vector
 // logits [n * K]; bf the per-slot B-factors
 template <class R> inline double bfactorLoss(const Layout& B, const std::vector<double>& bf, const R* logits, int K, double scale,
                                               double* g) {
+  if (B.n <= 0 || K <= 0) return 0.0;
+  auto okBf = [&](int t) {
+    return (size_t)t < B.rep.size() && B.rep[(size_t)t] >= 0 &&
+           (size_t)B.rep[(size_t)t] < bf.size() && bf[(size_t)B.rep[(size_t)t]] > 1e-5;
+  };
   double cnt = 0;
-  for (int t = 0; t < B.n; ++t) cnt += B.rep[t] >= 0 && bf[B.rep[t]] > 1e-5;
+  for (int t = 0; t < B.n; ++t) cnt += okBf(t);
   const double den = 1e-5 + cnt;
   const double sc = scale / den;
   const detail::EdgeBinTable binTab(0.0, 100.0, K);
   double sum = 0;
   for (int t = 0; t < B.n; ++t) {
-    if (!(B.rep[t] >= 0 && bf[B.rep[t]] > 1e-5)) continue;
-    sum += detail::crossEntropyFast(logits + (size_t)t * K, K, binTab(bf[B.rep[t]]), sc, g ? g + (size_t)t * K : nullptr);
+    if (!okBf(t)) continue;
+    sum += detail::crossEntropyFast(logits + (size_t)t * K, K, binTab(bf[(size_t)B.rep[(size_t)t]]), sc, g ? g + (size_t)t * K : nullptr);
   }
   return sum / den;
 }

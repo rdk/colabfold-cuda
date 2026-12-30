@@ -8,6 +8,11 @@
 #define LF_FL16_SEER_EARLY 0
 #endif
 
+// Opt-in 32-bit key-mask traversal for the ordinary combined sparse issuer.
+#ifndef LF_FL16_SEER_WORD_CURSOR
+#define LF_FL16_SEER_WORD_CURSOR 0
+#endif
+
 // Independent experiments for the wide gated sparse kernel only. The 16-bit
 // bias is reused across row groups, unlike the row-specific Q/K/V streams.
 #ifndef LF_FL16_SEER_BHINT
@@ -736,11 +741,27 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           if (!isTrip) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, qC0, q0 + 3 * BQ, qR0);
         }
         if constexpr (SPARSE) {
+          if constexpr (LF_FL16_SEER_WORD_CURSOR && !GATED && PAIR8 == 0) {
+            const uint32_t high = (uint32_t)(spRem >> 32);
+            const int lastWord = (high != 0u);
 #pragma unroll 1
-          while (spRem) {
-            const int t = __ffsll((long long)spRem) - 1;
-            spRem &= spRem - 1ull;
-            issueKV(t);
+            for (int word = 0; word <= lastWord; ++word) {
+              const int base = word * 32;
+              uint32_t rem = word == 0 ? (uint32_t)spRem : high;
+#pragma unroll 1
+              while (rem) {
+                const int t = base + __ffs((int)rem) - 1;
+                rem &= rem - 1u;
+                issueKV(t);
+              }
+            }
+          } else {
+#pragma unroll 1
+            while (spRem) {
+              const int t = __ffsll((long long)spRem) - 1;
+              spRem &= spRem - 1ull;
+              issueKV(t);
+            }
           }
         } else {
 #pragma unroll 1

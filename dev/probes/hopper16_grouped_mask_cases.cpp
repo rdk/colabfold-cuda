@@ -62,6 +62,7 @@ template<class Pick>
 void preparePackets(Packet& query, Packet& group, Shape shape, Pick pick) {
   const auto [tiles, rows, heads, offset, diag] = shape;
   assert(size_t(shape.groups()) * heads * MAX_TILES16 <= query.masks.size());
+  std::fill_n(group.header, 16, ~uint32_t{0});
   auto* queryHeader = query.header;
   queryHeader[0] = 3;
   queryHeader[1] = diag;
@@ -77,8 +78,13 @@ void preparePackets(Packet& query, Packet& group, Shape shape, Pick pick) {
         writeGroup(g, h, tid, rows, heads, tiles, offset, diag, picked, group.header);
     }
   }
-  assert(group.header[0] == Wide16Groups::TAG &&
-         std::equal(queryHeader + 1, queryHeader + 16, group.header + 1));
+  for (int i = 0; i < 16; ++i) {
+    const uint32_t expected = i == 0 ? Wide16Groups::TAG : queryHeader[i];
+    if (group.header[i] != expected) {
+      std::fprintf(stderr, "group header[%d]=%u, expected %u\n", i, group.header[i], expected);
+      std::exit(1);
+    }
+  }
 }
 
 constexpr uint64_t threeKeys = (1ull << 4) | (1ull << 5) | (1ull << 6);

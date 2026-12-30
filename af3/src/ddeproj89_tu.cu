@@ -31,7 +31,7 @@ __global__ void repack(const half* in, half* out) {
 __device__ __forceinline__ int sw(int r, int c) { return 32 * r + (c ^ (((r >> 1) & 3) * 8)); }
 __device__ __forceinline__ void ldm(U (&v)[4], U p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-               : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]) : "r"(p));
+               : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]) : "r"(p) : "memory");
 }
 __device__ __forceinline__ void mma(float (&d)[4], const U (&x)[4], U b0, U b1) {
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"

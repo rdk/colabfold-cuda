@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -13,13 +14,40 @@ import numpy as np
 from oracle import read_native
 
 
+def _check(cond, msg=None):
+    if not cond:
+        raise AssertionError() if msg is None else AssertionError(msg)
+
+
+def read_query_a3m(path):
+    """Read all sequence lines for the first (query) entry in an A3M file."""
+    chunks = []
+    in_query = False
+    with Path(path).open(encoding='utf-8') as f:
+        for line in f:
+            s = line.strip()
+            if not s or s.startswith('#'):
+                continue
+            if s.startswith('>'):
+                if in_query:
+                    break
+                in_query = True
+                continue
+            if in_query:
+                chunks.append(s)
+    query = ''.join(chunks)
+    if not in_query or not query:
+        raise ValueError(f'A3M has no query sequence: {path}')
+    return query
+
+
 def prediction(path):
     ca = np.array([[float(s[k:k+8]) for k in (30, 38, 46)]
                    for s in path.read_text().splitlines() if s.startswith('ATOM') and s[12:16] == ' CA '])
     raw = json.loads(path.with_name(path.stem + '_raw_confidences.json').read_text())
     values = dict(ca=ca, plddt=np.array(raw['plddt']), ptm=np.array(raw['ptm']), pae=np.array(raw['pae']))
-    assert len(ca) == len(values['plddt']) > 0 and len(ca)**2 == len(values['pae'])
-    assert all(np.isfinite(v).all() for v in values.values())
+    _check(len(ca) == len(values['plddt']) > 0 and len(ca)**2 == len(values['pae']))
+    _check(all(np.isfinite(v).all() for v in values.values()))
     return values
 
 
@@ -30,7 +58,7 @@ def masks(path, length, templates, passes):
         data = Path(f'{path}.masks-{p}.bin').read_bytes()
         digests.append(hashlib.sha256(data).hexdigest())
         mask = np.frombuffer(data, np.uint8)
-        assert mask.max() == 1
+        _check(mask.size > 0 and mask.max() == 1)
         offset = 0
         for blocks, pair, msa in [(4, 128, 64), (48, 128, 256), (2 * templates, 64, 0)]:
             for _ in range(blocks):
@@ -39,11 +67,11 @@ def masks(path, length, templates, passes):
                     part = mask[offset:offset+count]
                     offset += count
                     key = hashlib.sha256(part).digest()
-                    assert key not in seen, 'reused dropout mask'
+                    _check(key not in seen, 'reused dropout mask')
                     seen.add(key)
                     rate = .85 if channels == msa else .75
-                    assert abs(part.mean() - rate) < 6 * np.sqrt(rate * (1 - rate) / count)
-        assert offset == len(mask)
+                    _check(abs(part.mean() - rate) < 6 * np.sqrt(rate * (1 - rate) / count))
+        _check(offset == len(mask))
     return digests
 
 
@@ -60,7 +88,12 @@ def reference(oracle, mode, run, root, templates):
         checks.insert(0, ('template torsion features', 1e-4))
     for label, bound in checks:
         match = re.search(rf'{label}\s+relRMS (\S+)', log)
-        assert match and float(match[1]) <= bound, (label, bound, log)
+        _check(match is not None, (label, bound, log))
+        try:
+            val = float(match[1])
+        except ValueError as exc:
+            raise AssertionError((label, bound, log)) from exc
+        _check(math.isfinite(val) and 0.0 <= val <= bound, (label, bound, log))
     # Also use normal storage/fusion (--oracle uses float pair and MSA
     # storage). If available, replay the reference draws through a graph.
     for p in (0, 3):
@@ -70,15 +103,15 @@ def reference(oracle, mode, run, root, templates):
         path = root / ('normal.pdb' if not p else 'recycled.pdb')
         log = run(path, ['--use-dropout', f'--recycles={p}'], env)
         if p:
-            assert 'graph replay' in log
+            _check('graph replay' in log)
         errors = compare(prediction(path), np.load(data))
         print(mode, 'pass', p, 'CA RMSD, pLDDT MAE, |delta pTM|, PAE MAE:', *errors)
         # One-pass tolerances. Recycle feedback can switch discrete distance
         # bins, so report later differences without applying one-pass limits.
-        assert np.isfinite(errors).all()
+        _check(np.isfinite(errors).all())
         if not p:
             limits = (.005, .01, .0001, .005) if exact else (.3, .5, .01, .3)
-            assert all(x < limit for x, limit in zip(errors, limits)), (errors, limits)
+            _check(all(x < limit for x, limit in zip(errors, limits)), (errors, limits))
 
 
 def compare(pred, ref):
@@ -92,7 +125,7 @@ def compare(pred, ref):
 def check(args, mode, root, x):
     passes = 4
     length, templates = int(x['meta/tokens']), int(x.get('meta/templates', 0))
-    assert x['meta/passes'] >= passes, 'prepare at least four passes (--recycles=3)'
+    _check(x['meta/passes'] >= passes, 'prepare at least four passes (--recycles=3)')
     common = [f'--weights={args.weights}']
     if mode == 'exact':
         common.append('--f32')
@@ -102,7 +135,7 @@ def check(args, mode, root, x):
         cmd = [args.binary, args.input, *common, f'--out={out}', '--raw-confidences', *flags]
         p = subprocess.run(cmd, env=environ, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
         out.with_suffix('.log').write_text(p.stdout)
-        assert p.returncode == 0, p.stdout
+        _check(p.returncode == 0, p.stdout)
         return p.stdout
 
     if args.oracle:
@@ -123,16 +156,16 @@ def check(args, mode, root, x):
 
     a, b, off, direct = [root / (name + '.pdb') for name in ('a', 'b', 'off', 'direct')]
     for out, seed in [(a, 7), (b, 8), (off, None)]:
-        assert 'graph replay' in run(out, flags(seed), env), 'use a test build with CUDA graphs'
-    assert 'graph replay' not in run(direct, flags(7), dict(env, AF2_TEST_NO_GRAPH='1'))
+        _check('graph replay' in run(out, flags(seed), env), 'use a test build with CUDA graphs')
+    _check('graph replay' not in run(direct, flags(7), dict(env, AF2_TEST_NO_GRAPH='1')))
     same(a, direct)
 
     def digests(out):
         return masks(out, length, templates, passes)
 
     ah, bh = digests(a), digests(b)
-    assert ah == digests(direct) and set(ah).isdisjoint(bh)
-    assert not np.array_equal(prediction(a)['pae'], prediction(b)['pae'])
+    _check(ah == digests(direct) and set(ah).isdisjoint(bh))
+    _check(not np.array_equal(prediction(a)['pae'], prediction(b)['pae']))
     # The server supplies seed 7 only to enabled jobs. Override it for B, then inherit it again.
     jobs = root / 'jobs'
     jobs.mkdir()
@@ -146,27 +179,26 @@ def check(args, mode, root, x):
     (jobs / 'quit.job').write_text('quit\n')
     subprocess.run([args.binary, '-', *common, f'--serve={jobs}', '--seed=7', '--warm=64,8,8,0'],
                    env=env, check=True, timeout=300)
-    assert (jobs / 'duplicate.done').read_text().strip() != '0' and 'seed' in (jobs / 'duplicate.log').read_text()
-    assert not (root / 'bad.pdb').exists()
+    _check((jobs / 'duplicate.done').read_text().strip() != '0' and 'seed' in (jobs / 'duplicate.log').read_text())
+    _check(not (root / 'bad.pdb').exists())
     for i, (cold, seed) in enumerate(order):
-        assert (jobs / f'{i}.done').read_text().strip() == '0', (jobs / f'{i}.log').read_text()
+        if (jobs / f'{i}.done').read_text().strip() != '0':
+            raise AssertionError((jobs / f'{i}.log').read_text())
         warm = root / f'{i}.pdb'
         same(warm, cold)
         if seed is not None:
-            assert digests(warm) == (ah if seed == 7 else bh)
+            _check(digests(warm) == (ah if seed == 7 else bh))
         else:
-            assert not list(root.glob(f'{i}.pdb.masks-*'))
+            _check(not list(root.glob(f'{i}.pdb.masks-*')))
     print(mode, 'graph/direct and cold/resident A-B-A-off-A passed. Seed 7 SHA-256 per pass:', *ah)
     return ah, bh
 
 
 def sample(args, root):
     """Exercise the ordinary command, including both template-enabled models."""
-    with args.a3m.open() as f:
-        next(line for line in f if line.startswith('>'))
-        query = next(f).strip()
+    query = read_query_a3m(args.a3m)
     slots = args.template.split(',')
-    assert query and len(slots) == 4 and all(slots), 'provide a single-chain A3M and four template slots'
+    _check(query and len(slots) == 4 and all(slots), 'provide a single-chain A3M and four template slots')
     for model in (1, 2):
         for count in range(5):
             flags = [args.binary, f'--model=model_{model}_ptm', '--defaults', '--use-dropout',
@@ -181,16 +213,16 @@ def sample(args, root):
                 p = subprocess.run([*flags, f'--seed={seed}', f'--out={out}'], text=True,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
                 out.with_suffix('.log').write_text(p.stdout)
-                assert p.returncode == 0, p.stdout
+                _check(p.returncode == 0, p.stdout)
                 r = prediction(out)
-                assert len(r['ca']) == len(query) and 0 <= r['ptm'] <= 1
+                _check(len(r['ca']) == len(query) and 0 <= r['ptm'] <= 1)
                 summary = json.loads((root / (out.stem + '_summary_confidences.json')).read_text())
                 detail = json.loads((root / (out.stem + '_confidences.json')).read_text())
-                assert np.isfinite([summary['mean_plddt'], summary['ptm']]).all()
-                assert np.isfinite(detail['atom_plddts']).all()
+                _check(np.isfinite([summary['mean_plddt'], summary['ptm']]).all())
+                _check(np.isfinite(detail['atom_plddts']).all())
                 for key in ('pae', 'contact_probs'):
                     matrix = np.asarray(detail[key])
-                    assert matrix.shape == (len(query), len(query)) and np.isfinite(matrix).all()
+                    _check(matrix.shape == (len(query), len(query)) and np.isfinite(matrix).all())
                 if i == 0:
                     first = r
                 elif i == 5:
@@ -228,7 +260,7 @@ def main():
             root = (args.out or Path(tmp)) / mode
             root.mkdir(parents=True)
             hashes.append(check(args, mode, root, x))
-        assert hashes[0] == hashes[1], 'masks changed with precision'
+        _check(hashes[0] == hashes[1], 'masks changed with precision')
 
 
 if __name__ == '__main__':

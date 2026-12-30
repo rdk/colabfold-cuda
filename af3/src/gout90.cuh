@@ -79,7 +79,7 @@ struct Params {
 };
 
 #if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
-#if defined(LF_GOUT90_HOT)   // (not a template: its one definition is gout90_tu.cu's)
+#if defined(LF_GOUT90_HOT) || defined(LF_GOUT90_SPLIT_BIAS) || defined(LF_GOUT90_SPLIT_GIN) || defined(LF_GOUT90_SPLIT_GIN_BIAS)   // (not a template: its one definition is gout90_tu.cu's)
 __global__ void __launch_bounds__(NTHR, 1) gout90K(const __grid_constant__ Params p);
 #else
 __global__ void __launch_bounds__(NTHR, 1) gout90K(const __grid_constant__ Params p) {
@@ -416,9 +416,9 @@ inline LF_TLS FuseTrans FUSE_TRANS;
 #define LF_ROWCOL8 1
 #endif
 // Hopper parallel Row+Col pair attention (--no-fp8 --approx=2, OpenBind-0 only, L >= 385; after bio-rat #1234 & WARP).
-// Default off until FoldBench-scored.
+// On: FoldBench, 150 targets, six seeds, dense. Not beside the sparse form, which was not scored with it.
 #ifndef LF_ROWCOL16
-#define LF_ROWCOL16 0
+#define LF_ROWCOL16 1
 #endif
 #if (LF_GT3_TIN8 || LF_ROWCOL8) && !defined(LF_GOUT90_TU)
 struct FuseTin8 {

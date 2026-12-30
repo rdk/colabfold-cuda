@@ -5,6 +5,7 @@
 #include <cublasLt.h>
 #include <cuda_bf16.h>
 #include "pair16.h"
+#include "scratch_release.h"
 #include <cerrno>
 #include <charconv>
 #include <stdexcept>
@@ -2211,13 +2212,6 @@ struct FloorFor {
 // in the graph a later pass replays - AF2's stacks from pass 1 on, an illegal address)
 inline LF_TLS std::map<std::string, int> SHARED_SLOT;                 // a buffer's name -> its slot
 inline LF_TLS std::set<int> SLOT_CAPTURED;                           // slots handed out while a stream captured
-inline bool scratchNameMatches(const std::string& name, std::initializer_list<const char*> names) {
-  for (const char* p : names) {
-    size_t len = strlen(p);
-    if (len && p[len - 1] == '.' ? !name.compare(0, len, p) : name == p) return true;
-  }
-  return false;
-}
 inline std::string heldAs(const std::string& name) {
   auto it = SHARED_SLOT.find(name);
   return it == SHARED_SLOT.end() ? name : "slot." + std::to_string(it->second);
@@ -2227,12 +2221,7 @@ inline void releaseScratch(std::initializer_list<const char*> names) {
   cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
   if (capturing != cudaStreamCaptureStatusNone) return;
   bool synced = false;
-  std::set<std::string> slots, kept;
-  for (auto& [name, k] : SHARED_SLOT) {
-    if (scratchNameMatches(name, names)) slots.insert("slot." + std::to_string(k));
-    else if (SLOT_CAPTURED.count(k)) kept.insert("slot." + std::to_string(k));
-  }
-  for (auto& k : kept) slots.erase(k);
+  const auto slots = scratchSlotsToRelease(names, SHARED_SLOT, SLOT_CAPTURED);
   for (auto& [name, slot] : SCRATCH) {
     if (!slot.first) continue;
     if (!scratchNameMatches(name, names) && !slots.count(name)) continue;
@@ -2249,12 +2238,7 @@ inline void releaseScratchStream(std::initializer_list<const char*> names) {
   if (!on) { releaseScratch(names); return; }
   cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
   if (capturing != cudaStreamCaptureStatusNone) return;
-  std::set<std::string> slots, kept;
-  for (auto& [name, k] : SHARED_SLOT) {
-    if (scratchNameMatches(name, names)) slots.insert("slot." + std::to_string(k));
-    else if (SLOT_CAPTURED.count(k)) kept.insert("slot." + std::to_string(k));
-  }
-  for (auto& k : kept) slots.erase(k);
+  const auto slots = scratchSlotsToRelease(names, SHARED_SLOT, SLOT_CAPTURED);
   for (auto& [name, slot] : SCRATCH) {
     if (!slot.first) continue;
     if (!scratchNameMatches(name, names) && !slots.count(name)) continue;

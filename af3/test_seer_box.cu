@@ -3,6 +3,7 @@
 #include <src/seer_meta.cuh>
 
 #include <algorithm>
+#include <bitset>
 #include <cmath>
 #include <climits>
 #include <cstdint>
@@ -43,7 +44,7 @@ __host__ __device__ bool fullBias(Fixture fixture, int denseCount, int h, int qt
 }
 
 uint32_t lowBits(int count) {
-  return ~uint32_t{0} >> (32 - count);
+  return count > 0 ? ~uint32_t{0} >> (32 - count) : 0u;
 }
 
 __global__ void initBias(half* bias, int n, int stride, int tiles, bool transposed,
@@ -66,11 +67,7 @@ __global__ void initBias(half* bias, int n, int stride, int tiles, bool transpos
   }
 }
 
-uint32_t expected(int group, int h, int qt, int tiles, Fixture fixture, int denseCount) {
-  if (fullBias(fixture, denseCount, h, qt, tiles) || (fixture == Fixture::nonfinite && (group == 0 || h < 3))) {
-    return lowBits(tiles);
-  }
-  const int k = std::min(tiles, LF_FL_SP_SEER_K);
+uint32_t rankedMask(int k, int h, int qt, int tiles) {
   const int strongest = winner(h, qt, tiles);
   uint32_t mask = strongest < k ? lowBits(k) : lowBits(k - 1) | (1u << strongest);
   if (LF_FL_SP_DIAG & 1) mask |= 1u << qt;
@@ -79,6 +76,22 @@ uint32_t expected(int group, int h, int qt, int tiles, Fixture fixture, int dens
     if (qt + 1 < tiles) mask |= 1u << (qt + 1);
   }
   return mask;
+}
+
+uint32_t expectedBias(int h, int qt, int tiles, Fixture fixture, int denseCount) {
+  if (fullBias(fixture, denseCount, h, qt, tiles) || (fixture == Fixture::nonfinite && h < 3)) return lowBits(tiles);
+  // In each ranked row the winning tile is at least 18 log2 units above
+  // the rest, even for a one-token key tail. No dropped tile triggers rescue.
+  const int k = std::min(tiles, std::max(1, LF_FL_SP_MIN_K));
+  const uint32_t mask = rankedMask(k, h, qt, tiles);
+  return std::bitset<32>(mask).count() < 3 ? (mask | 7u) : mask;
+}
+
+uint32_t expected(int group, int h, int qt, int tiles, Fixture fixture, int denseCount) {
+  if (fullBias(fixture, denseCount, h, qt, tiles) || (fixture == Fixture::nonfinite && (group == 0 || h < 3))) {
+    return lowBits(tiles);
+  }
+  return rankedMask(std::min(tiles, LF_FL_SP_SEER_K), h, qt, tiles);
 }
 
 void printTiming(int n, int stride, bool transposed, const char* fixture, const cudaDeviceProp& info,
@@ -107,13 +120,15 @@ void run(int n, int stride, bool transposed, Fixture fixture, const cudaDevicePr
   const size_t meta = static_cast<size_t>(n) * tiles * channels;
   const size_t maskCount = static_cast<size_t>(groups) * heads * width;
   const size_t words = 16 + maskCount + 32;
+  constexpr size_t biasWords = heads * width;
+  constexpr size_t rescueWords = biasWords + 32;
   half* bias = allocate<half>(static_cast<size_t>(heads) * n * stride);
   half* q = allocate<half>(meta);
   uint16_t* keys = allocate<uint16_t>(meta);
   float* lse = allocate<float>(static_cast<size_t>(heads) * n * width);
   float* maxima = allocate<float>(heads * width * width);
   uint8_t* bad = allocate<uint8_t>(heads * width * width);
-  uint32_t* rescue = allocate<uint32_t>(heads * width);
+  uint32_t* rescue = allocate<uint32_t>(rescueWords);
   uint32_t* masks = allocate<uint32_t>(words);
   cudaStream_t stream;
   ckCuda(cudaStreamCreate(&stream));
@@ -163,9 +178,27 @@ void run(int n, int stride, bool transposed, Fixture fixture, const cudaDevicePr
     return hash;
   };
   const auto preflight = [&](int poison) {
+    ckCuda(cudaMemsetAsync(rescue, poison, rescueWords * sizeof(uint32_t), stream));
     ckCuda(cudaMemsetAsync(masks, poison, words * sizeof(uint32_t), stream));
     launch();
-    return verify(poison);
+    const uint64_t hash = verify(poison);
+    const uint32_t guard = uint32_t(poison) * 0x01010101u;
+    std::vector<uint32_t> biasMasks(rescueWords);
+    ckCuda(cudaMemcpy(biasMasks.data(), rescue, rescueWords * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    for (int h = 0; h < heads; ++h) {
+      for (int qt = 0; qt < width; ++qt) {
+        const uint32_t want = qt < tiles ? expectedBias(h, qt, tiles, fixture, denseCount) : guard;
+        const uint32_t got = biasMasks[h * width + qt];
+        if (got != want) {
+          std::fprintf(stderr, "n=%d transposed=%d fixture=%d bias head=%d qt=%d got=%08x expected=%08x\n",
+                       n, transposed, int(fixture), h, qt, got, want);
+          std::exit(1);
+        }
+      }
+    }
+    for (size_t i = biasWords; i < rescueWords; ++i)
+      check(biasMasks[i] == guard, "bias mask allocation guard changed");
+    return hash;
   };
   const uint64_t first = preflight(0x5a);
   check(preflight(0xa5) == first, "box masks changed across replays");
@@ -215,6 +248,7 @@ int main(int argc, char** argv) {
   ckCuda(cudaGetDeviceProperties(&info, device));
   check(info.major == 9 && info.minor == 0, "sm_90a Hopper is required");
   if (argc == 1) {
+    run(385, 389, false, Fixture::ranked, info);
     run(1985, 1992, false, Fixture::denseBias, info);
     run(1985, 1992, true, Fixture::ranked, info);
     run(1984, 1985, false, Fixture::ranked, info);

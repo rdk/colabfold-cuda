@@ -402,7 +402,7 @@ for port in "${ports[@]}"; do
   if [ "$port" = af2 ]; then
     # The grid and triangle dispatchers reference explicit instantiations in the two hot units.
     # Keep the sources hashed for the ready check and the sources linked into cf-af2 in sync.
-    af2_hopper=("$here"/af3/src/flash90*.cu "$here"/af3/src/opmfused90_tu.cu "$here"/af3/src/{tout90,gout90}{,_hot}_tu.cu)
+    af2_hopper=("$here"/af3/src/flash90*.cu "$here"/af3/src/opmfused90_tu.cu "$here"/af3/src/tout90{,_hot}_tu.cu "$here"/af3/src/gout90*_tu.cu)
     extra=("${af2_hopper[@]}" "$here"/omm/relax/*.h "$here"/omm/relax/*.cuh "$here"/omm/relax/relax_lib.cu "$here"/cpp/relax/*.h "$here"/cpp/relax/*.inc "$here"/cpp/relax/lbfgs/*)
   fi
   # (rfd4p is built on ef2's ops and af3's flash, and links its OWN featuriser object -
@@ -452,7 +452,7 @@ for port in "${ports[@]}"; do
     heavy=(); rest=()
     for x in "${others[@]}"; do
       case "$(basename "$x")" in
-        tok90_tu.cu|tok90_e8_tu.cu|tok90_hot_tu.cu|tok90_vt8_tu.cu|tok90_hot_vt8_tu.cu|gout90_tu.cu|tout90_tu.cu|flash90_keepkv_tu.cu|flash90_long.cu|flash90_4x4_8_tu.cu|flash90_4x4_8_l32_tu.cu|flash90_4x4_8_l48_tu.cu|flash90_4x4_8_l64_tu.cu|flash90_4x4_16_tu.cu|flash90_4x4_16_l32_tu.cu|flash90_4x4_16_l48_tu.cu|flash90_4x4_16_l64_tu.cu|flash90_4x2_16_tu.cu|opmfused90_tu.cu)
+        tok90_tu.cu|tok90_e8_tu.cu|tok90_hot_tu.cu|tok90_vt8_tu.cu|tok90_hot_vt8_tu.cu|gout90_tu.cu|gout90_bias_tu.cu|gout90_gin_tu.cu|gout90_gin_bias_tu.cu|tout90_tu.cu|flash90_keepkv_tu.cu|flash90_long.cu|flash90_4x4_8_tu.cu|flash90_4x4_8_l32_tu.cu|flash90_4x4_8_l48_tu.cu|flash90_4x4_8_l64_tu.cu|flash90_4x4_16_tu.cu|flash90_4x4_16_l32_tu.cu|flash90_4x4_16_l48_tu.cu|flash90_4x4_16_l64_tu.cu|flash90_4x2_16_tu.cu|opmfused90_tu.cu|ofold_flash80_tu.cu)
           heavy+=("$x") ;;
         *) rest+=("$x") ;;
       esac

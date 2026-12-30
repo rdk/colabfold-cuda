@@ -19,6 +19,7 @@ Run where the path under proof runs: the FP8 path only on sm_89 and newer (an L4
     python3 dev/scratch_proof.py --modes=0,1 --no-build # binaries already at <tmp>/cf-<port>.<mode>
     python3 dev/scratch_proof.py --only=5caj-msa,6mrr   # some cases (the served orders keep only these)
     python3 dev/scratch_proof.py --port=af3 --skip-models=af3   # without a model's cases (weights not fetched here)
+    python3 dev/scratch_proof.py --repeat                   # check each server's repeated first job and rerun the control
     python3 dev/scratch_proof.py --tmp=<dir>            # default /tmp/<port>-scratch-proof
 
 Leaves cf-<port> as the shipped build when it built one (it builds 'ship' last).
@@ -67,7 +68,7 @@ def build_parser():
     parser.add_argument("--no-build", action="store_true",
                         help="reuse existing binaries in --tmp")
     parser.add_argument("--repeat", action="store_true",
-                        help="repeat the control mode to check determinism")
+                        help="check the repeated first job on each server and rerun the control mode")
     return parser
 
 
@@ -321,6 +322,13 @@ def main(argv=None):
             for key, out in outs:
                 got[f"served {tag} {key}"] = out
             print(f"[{mode}] served {tag}: {len(outs)} folds", flush=True)
+            if REPEAT and order[0] == order[-1]:
+                first, last = outs[0], outs[-1]
+                records = atom_lines(first[1])
+                if not records or records != atom_lines(last[1]):
+                    print(f"[{mode}] served {tag}: repeated job {last[0]} differs from {first[0]} or lacks atoms",
+                          flush=True)
+                    failed += 1
         results[mode] = got
     print(f"\nagainst the control (mode {control}), ATOM records byte for byte:")
     for mode in runs[1:]:

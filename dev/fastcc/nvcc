@@ -43,6 +43,17 @@ PREFIX_THROUGH = (
     '--dependency-output', '--dependency-target-name',
 )
 if any(a in EXACT_THROUGH or a.startswith(PREFIX_THROUGH) for a in args): through()
+# ptxas can read an untracked options file or print a report that a cache hit would skip.
+for i, arg in enumerate(args):
+    flag, eq, value = arg.partition('=')
+    if flag not in ('-Xptxas', '--ptxas-options'): continue
+    if not eq:
+        if i + 1 == len(args): through()
+        value = args[i + 1]
+    # Leave quoting, escapes and whitespace splitting to nvcc.
+    if any(c.isspace() or c in "'\"\\" for c in value): through()
+    if any(opt.partition('=')[0] in ('-optf', '--options-file', '-v', '--verbose', '-v2', '--verbose2')
+           for opt in value.split(',')): through()
 # The include walk treats -Idir as one literal path. nvcc also accepts -I=dir and -Ia,b.
 if any(a.startswith('-I=') or (a.startswith('-I') and ',' in a) for a in args): through()
 src_abs = os.path.join(os.getcwd(), srcs[0])

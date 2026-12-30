@@ -3,6 +3,7 @@
 #include "src/sparsegrid80.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -128,6 +129,9 @@ void execute(int n, int heads, bool transpose, bool adaptive, bool timing) {
     require(std::all_of(padding, padding + guard, [](unsigned char x) { return x == 0x55; }), "workspace guard modified");
     std::vector<T> output(total * row);
     check(cudaMemcpy(output.data(), out.ptr, outBytes, cudaMemcpyDeviceToHost));
+    // Both graphs start with the same NaN fill. Byte parity alone misses a store omitted by both.
+    require(std::all_of(output.begin(), output.end(), [](T v) { return std::isfinite(static_cast<float>(v)); }),
+            "missing or non-finite WIDE output");
     return output;
   };
 

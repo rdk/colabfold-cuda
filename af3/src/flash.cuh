@@ -2646,6 +2646,47 @@ flashGrid2R64K(const half* __restrict__ qkvg, const half* __restrict__ bias,
   __trap();
 #endif
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__global__ void __launch_bounds__(32) fg2r64Sm80PlusProbeK() {}
+#else
+__global__ void fg2r64Sm80PlusProbeK() {}
+#endif
+template <class OT>
+inline bool fg2r64Ready(int bytes) {
+  static LF_TLS int state = 0;  // 0 unprobed, 1 ready, -1 unavailable
+  if (state != 0) return state > 0;
+  if (capturingNow() || !fitsSmem(bytes)) return false;
+  cudaFuncAttributes pa{}, ka{};
+  if (cudaFuncGetAttributes(&pa, (const void*)fg2r64Sm80PlusProbeK) != cudaSuccess ||
+      cudaFuncGetAttributes(&ka, (const void*)flashGrid2R64K<OT>) != cudaSuccess) {
+    (void)cudaGetLastError();
+    state = -1;
+    return false;
+  }
+  if (pa.maxThreadsPerBlock != 32 ||
+      pa.ptxVersion < 80 || pa.binaryVersion < 80 ||
+      ka.ptxVersion < 80 || ka.binaryVersion < 80) {
+    state = -1;
+    return false;
+  }
+  // Raised, never lowered, under a per-instantiation lock (matching smemAttrNamed).
+  static std::mutex mu;
+  std::lock_guard<std::mutex> hold(mu);
+  if (cudaFuncGetAttributes(&ka, (const void*)flashGrid2R64K<OT>) != cudaSuccess) {
+    (void)cudaGetLastError();
+    state = -1;
+    return false;
+  }
+  if (ka.maxDynamicSharedSizeBytes < bytes) {
+    if (cudaFuncSetAttribute(flashGrid2R64K<OT>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
+      (void)cudaGetLastError();
+      state = -1;
+      return false;
+    }
+  }
+  state = 1;
+  return true;
+}
 template <class OT>
 inline bool flashGrid2R64Run(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows,
                              float scale, const float* qBias, size_t rowStride = 0, size_t posStride = 0,
@@ -2660,14 +2701,7 @@ inline bool flashGrid2R64Run(const half* qkvg, const half* bias, int stride, OT*
   if ((rowStride % 8) != 0 || (posStride % 8) != 0 || (outRowStride % 8) != 0 || (outPosStride % 8) != 0) return false;
   if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) != 0) return false;
   constexpr int BYTES = 49152;
-  if (!fitsSmem(BYTES)) return false;
-  static LF_TLS bool attr = false;
-  if (!attr) {
-    if (capturingNow()) return false;
-    if constexpr (std::is_same_v<OT, half>) smemAttr((flashGrid2R64K<half>), BYTES);
-    else smemAttr((flashGrid2R64K<__nv_bfloat16>), BYTES);
-    attr = true;
-  }
+  if (!fg2r64Ready<OT>(BYTES)) return false;
   const size_t per = 65535 / heads * 2;
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
@@ -3027,6 +3061,47 @@ flashGrid2R64K_40k(const half* __restrict__ qkvg, const half* __restrict__ bias,
   __trap();
 #endif
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+__global__ void __launch_bounds__(32) fg2r64_40kSm80ProbeK() {}
+#else
+__global__ void fg2r64_40kSm80ProbeK() {}
+#endif
+template <class OT>
+inline bool fg2r64_40kReady(int bytes) {
+  static LF_TLS int state = 0;  // 0 unprobed, 1 ready, -1 unavailable
+  if (state != 0) return state > 0;
+  if (capturingNow() || !fitsSmem(bytes)) return false;
+  cudaFuncAttributes pa{}, ka{};
+  if (cudaFuncGetAttributes(&pa, (const void*)fg2r64_40kSm80ProbeK) != cudaSuccess ||
+      cudaFuncGetAttributes(&ka, (const void*)flashGrid2R64K_40k<OT>) != cudaSuccess) {
+    (void)cudaGetLastError();
+    state = -1;
+    return false;
+  }
+  if (pa.maxThreadsPerBlock != 32 ||
+      pa.ptxVersion != 80 || pa.binaryVersion != 80 ||
+      ka.ptxVersion != 80 || ka.binaryVersion != 80) {
+    state = -1;
+    return false;
+  }
+  // Raised, never lowered, under a per-instantiation lock (matching smemAttrNamed).
+  static std::mutex mu;
+  std::lock_guard<std::mutex> hold(mu);
+  if (cudaFuncGetAttributes(&ka, (const void*)flashGrid2R64K_40k<OT>) != cudaSuccess) {
+    (void)cudaGetLastError();
+    state = -1;
+    return false;
+  }
+  if (ka.maxDynamicSharedSizeBytes < bytes) {
+    if (cudaFuncSetAttribute(flashGrid2R64K_40k<OT>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
+      (void)cudaGetLastError();
+      state = -1;
+      return false;
+    }
+  }
+  state = 1;
+  return true;
+}
 template <class OT>
 inline bool flashGrid2R64_40kRun(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows,
                                  float scale, const float* qBias, size_t rowStride = 0, size_t posStride = 0,
@@ -3039,14 +3114,7 @@ inline bool flashGrid2R64_40kRun(const half* qkvg, const half* bias, int stride,
   if ((rowStride % 8) != 0 || (posStride % 8) != 0 || (outRowStride % 8) != 0 || (outPosStride % 8) != 0) return false;
   if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) != 0) return false;
   constexpr int BYTES = 40960;
-  if (!fitsSmem(BYTES)) return false;
-  static LF_TLS bool attr = false;
-  if (!attr) {
-    if (capturingNow()) return false;
-    if constexpr (std::is_same_v<OT, half>) smemAttr((flashGrid2R64K_40k<half>), BYTES);
-    else smemAttr((flashGrid2R64K_40k<__nv_bfloat16>), BYTES);
-    attr = true;
-  }
+  if (!fg2r64_40kReady<OT>(BYTES)) return false;
   const size_t per = (size_t)(65535 / heads) * 2;
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
@@ -4989,11 +5057,38 @@ __global__ void __launch_bounds__(128, 4) seerMeanQKBlackwellK(
 #endif
 }
 
+#ifndef LF_GIN8H_SEER_SM12
+#define LF_GIN8H_SEER_SM12 0
+#endif
 struct BlackwellSelector {
   int n = 0, quantum = 0;
   bool tried = false, used = false, biasReady = false;
+#if LF_GIN8H_SEER_SM12 && LF_FL8_SP_SEER_SM12
+  bool wantFuse = false;
+  float fuseQs = 0.f;
+  const half* fusedQkvg = nullptr;
+  const uint8_t* fusedK8 = nullptr;
+  int fusedN = 0, fusedRows = 0;
+  bool fusedQ8 = false;
+  float fusedQs = 0.f;
+  void clearFused() { fusedQkvg = nullptr; fusedK8 = nullptr; fusedN = 0; fusedRows = 0; fusedQ8 = false; fusedQs = 0.f; }
+#endif
 };
 inline LF_TLS BlackwellSelector BW_SELECTOR;
+#if LF_GIN8H_SEER_SM12 && LF_FL8_SP_SEER_SM12
+struct BlackwellFuseScope {
+  bool prevWant;
+  float prevQs;
+  BlackwellFuseScope(bool w, float qs) : prevWant(BW_SELECTOR.wantFuse), prevQs(BW_SELECTOR.fuseQs) {
+    BW_SELECTOR.wantFuse = w;
+    BW_SELECTOR.fuseQs = qs;
+  }
+  ~BlackwellFuseScope() {
+    BW_SELECTOR.wantFuse = prevWant;
+    BW_SELECTOR.fuseQs = prevQs;
+  }
+};
+#endif
 
 // The mean writer and the selector live in separate translation units.
 // Verify both images before scheduling a sparse pass. A fatbin may carry
@@ -5029,8 +5124,19 @@ inline const uint32_t* blackwellMask(const half* qkvg, const uint8_t* K8, const 
   if (!job.used) return nullptr;
   auto& m = seer::metaDev16();
   const int tiles = (n + 63) / 64;
+#if LF_GIN8H_SEER_SM12 && LF_FL8_SP_SEER_SM12
+  const float qs = scale * LOG2E;
+  const bool meanDone = (job.fusedQkvg == qkvg && job.fusedK8 == K8 && job.fusedN == n &&
+                         job.fusedRows == (int)rows && job.fusedQ8 == q8 && job.fusedQs == qs);
+  job.clearFused();
+  if (!meanDone) {
+    auto mean = q8 ? seerMeanQKBlackwellK<true> : seerMeanQKBlackwellK<false>;
+    mean<<<dim3(tiles, (unsigned)rows), 128, 0, STREAM>>>(qkvg, K8, m.qMean, m.kMean, n, (int)rows, tiles, qs);
+  }
+#else
   auto mean = q8 ? seerMeanQKBlackwellK<true> : seerMeanQKBlackwellK<false>;
   mean<<<dim3(tiles, (unsigned)rows), 128, 0, STREAM>>>(qkvg, K8, m.qMean, m.kMean, n, (int)rows, tiles, scale * LOG2E);
+#endif
   seer::launchMeanSelectorBlackwellTU(bias, n, (int)rows, stride, LF_FL8_SEER_4K_K, seer::FL16_CHAIN_FLOOR_MASK,
                                       row0 == 0, m.qMean, m.kMean, m.bMax, m.spBuf64, STREAM);
   job.biasReady = true;

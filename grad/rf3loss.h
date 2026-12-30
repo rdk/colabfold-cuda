@@ -18,13 +18,25 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-#if (defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))) && !defined(__CUDACC__)
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
 #elif defined(__ARM_NEON) && defined(__aarch64__) && !defined(__CUDACC__)
 #include <arm_neon.h>
+#endif
+#if !defined(__CUDACC__) && defined(__x86_64__) && \
+    ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#define RF3_X86_RUNTIME_AVX2 1
+#else
+#define RF3_X86_RUNTIME_AVX2 0
+#endif
+#if RF3_X86_RUNTIME_AVX2 && \
+    ((defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 9) || (defined(__clang__) && __clang_major__ >= 10))
+#define RF3_X86_RUNTIME_AVX512 1
+#else
+#define RF3_X86_RUNTIME_AVX512 0
 #endif
 #include "of3loss.h"
 
@@ -284,6 +296,254 @@ alignas(64) static constexpr double EXP_T_LO[128] = {
   8.96076779103666777e-17, -1.03149280115311315e-16, 4.03887531092781666e-17, 8.20513263836919942e-18,
 };
 
+// Runtime x86-64 rounding-mode & ISA dispatch helpers so portable -O3 builds execute AVX-512F / AVX2+FMA
+// Ziv-guarded exp(double) without calling glibc fegetround() per row.
+static inline bool isRoundNearest() noexcept {
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64))
+  return (_mm_getcsr() & _MM_ROUND_MASK) == _MM_ROUND_NEAREST;
+#else
+  return std::fegetround() == FE_TONEAREST;
+#endif
+}
+
+#if RF3_ZIV_EXP_OK && !defined(__CUDACC__) && (RF3_X86_RUNTIME_AVX512 || defined(__AVX512F__))
+template <class R, int K_FIXED>
+#if RF3_X86_RUNTIME_AVX512
+__attribute__((target("avx512f")))
+#endif
+static inline double fillExpAvx512(const R* __restrict__ lg, int K_arg, double* __restrict__ ex) noexcept {
+  const int K = K_FIXED > 0 ? K_FIXED : K_arg;
+  double mx = (double)lg[0];
+  {
+    int k = 0;
+    if constexpr (std::is_same_v<R, float>) {
+      if (K >= 16) {
+        __m512 vm = _mm512_set1_ps(lg[0]);
+        for (; k + 15 < K; k += 16) {
+          __m512 v = _mm512_loadu_ps(lg + k);
+          vm = _mm512_mask_mov_ps(vm, _mm512_cmp_ps_mask(v, vm, _CMP_GT_OQ), v);
+        }
+        alignas(64) float tmp[16];
+        _mm512_storeu_ps(tmp, vm);
+        float mf = tmp[0];
+        for (int i = 1; i < 16; ++i) mf = std::max(mf, tmp[i]);
+        mx = (double)mf;
+      }
+    } else if constexpr (std::is_same_v<R, double>) {
+      if (K >= 8) {
+        __m512d vm = _mm512_set1_pd(lg[0]);
+        for (; k + 7 < K; k += 8) {
+          __m512d v = _mm512_loadu_pd(lg + k);
+          vm = _mm512_mask_mov_pd(vm, _mm512_cmp_pd_mask(v, vm, _CMP_GT_OQ), v);
+        }
+        alignas(64) double tmp[8];
+        _mm512_storeu_pd(tmp, vm);
+        mx = tmp[0];
+        for (int i = 1; i < 8; ++i) mx = std::max(mx, tmp[i]);
+      }
+    }
+    for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+  }
+  {
+    const __m512d vmx = _mm512_set1_pd(mx);
+    const __m512d inv_ln2 = _mm512_set1_pd(EXP_INV_LN2_128);
+    const __m512d c1 = _mm512_set1_pd(EXP_LN2_128_HI);
+    const __m512d c2 = _mm512_set1_pd(EXP_LN2_128_LO);
+    const __m512d lo_lim = _mm512_set1_pd(-708.0);
+    const __m512d hi_lim = _mm512_set1_pd(709.0);
+    const __m512d k6 = _mm512_set1_pd(1.0 / 720.0);
+    const __m512d k5 = _mm512_set1_pd(1.0 / 120.0);
+    const __m512d k4 = _mm512_set1_pd(1.0 / 24.0);
+    const __m512d k3 = _mm512_set1_pd(1.0 / 6.0);
+    const __m512d k2 = _mm512_set1_pd(0.5);
+    const __m512d cdelta = _mm512_set1_pd(EXP_ZIV_DELTA);
+    const __m512d vtiny = _mm512_set1_pd(0x1p-64);
+    const __m512i vabs_mask = _mm512_set1_epi64(0x7fffffffffffffffLL);
+    const __m512i mask127 = _mm512_set1_epi32(127);
+
+    uint64_t badLo = 0, badHi = 0;
+    int k = 0;
+    for (; k + 7 < K; k += 8) {
+      __m512d xv;
+      if constexpr (std::is_same_v<R, float>) {
+        xv = _mm512_cvtps_pd(_mm256_loadu_ps(lg + k));
+      } else {
+        xv = _mm512_loadu_pd(lg + k);
+      }
+      __m512d x = _mm512_sub_pd(xv, vmx);
+      __mmask8 rng = _mm512_cmp_pd_mask(x, lo_lim, _CMP_GT_OQ) & _mm512_cmp_pd_mask(x, hi_lim, _CMP_LE_OQ);
+      __m512d ax = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(x), vabs_mask));
+      __mmask8 bigX = _mm512_cmp_pd_mask(ax, vtiny, _CMP_GE_OQ);
+      __m512d xs = _mm512_maskz_mov_pd(rng & bigX, x);
+      __m512d kf = _mm512_roundscale_pd(_mm512_mul_pd(xs, inv_ln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+      __m512i ki = _mm512_castsi256_si512(_mm512_cvtpd_epi32(kf));
+      __m256i ji = _mm512_castsi512_si256(_mm512_and_si512(ki, mask127));
+      __m256i mi = _mm512_castsi512_si256(_mm512_srai_epi32(ki, 7));
+
+      __m512d r = _mm512_fnmadd_pd(kf, c2, _mm512_fnmadd_pd(kf, c1, xs));
+      __m512d ar = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(r), vabs_mask));
+      r = _mm512_maskz_mov_pd(_mm512_cmp_pd_mask(ar, vtiny, _CMP_GE_OQ), r);
+      __m512d r2 = _mm512_mul_pd(r, r);
+      __m512d q0 = _mm512_fmadd_pd(r, k3, k2);
+      __m512d q1 = _mm512_fmadd_pd(r2, k6, _mm512_fmadd_pd(r, k5, k4));
+      __m512d poly = _mm512_fmadd_pd(r2, _mm512_fmadd_pd(r2, q1, q0), r);
+
+      __m512d thi = _mm512_i32gather_pd(ji, EXP_T_HI, 8);
+      __m512d tlo = _mm512_i32gather_pd(ji, EXP_T_LO, 8);
+      __m512d tail = _mm512_fmadd_pd(thi, poly, tlo);
+      __m512d delta = _mm512_mul_pd(thi, cdelta);
+      __m512d up = _mm512_add_pd(thi, _mm512_add_pd(tail, delta));
+      __m512d dn = _mm512_add_pd(thi, _mm512_sub_pd(tail, delta));
+
+      __mmask8 ok = rng & _mm512_cmp_pd_mask(up, dn, _CMP_EQ_OQ);
+      __m512i exp_add = _mm512_slli_epi64(_mm512_cvtepi32_epi64(mi), 52);
+      __m512d res = _mm512_castsi512_pd(_mm512_add_epi64(_mm512_castpd_si512(up), exp_add));
+      _mm512_storeu_pd(ex + k, res);
+
+      const uint8_t bm = (uint8_t)(~ok);
+      if (k < 64) badLo |= ((uint64_t)bm << k);
+      else badHi |= ((uint64_t)bm << (k - 64));
+    }
+    if constexpr (K_FIXED == 0 || (K_FIXED % 8) != 0) {
+      for (; k < K; ++k) ex[k] = std::exp((double)lg[k] - mx);
+    }
+    while (badLo) { const int idx = ctz64(badLo); badLo &= badLo - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
+    if constexpr (K_FIXED == 0 || K_FIXED > 64) {
+      while (badHi) { const int idx = ctz64(badHi) + 64; badHi &= badHi - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
+    }
+  }
+  return mx;
+}
+#endif
+
+#if RF3_ZIV_EXP_OK && !defined(__CUDACC__) && (RF3_X86_RUNTIME_AVX2 || (defined(__AVX2__) && defined(__FMA__)))
+template <class R, int K_FIXED>
+#if RF3_X86_RUNTIME_AVX2
+__attribute__((target("avx2,fma")))
+#endif
+static inline double fillExpAvx2Fma(const R* __restrict__ lg, int K_arg, double* __restrict__ ex) noexcept {
+  const int K = K_FIXED > 0 ? K_FIXED : K_arg;
+  double mx = (double)lg[0];
+  {
+    int k = 0;
+    if constexpr (std::is_same_v<R, float>) {
+      if (K >= 8) {
+        __m256 vm = _mm256_set1_ps(lg[0]);
+        for (; k + 7 < K; k += 8) {
+          __m256 v = _mm256_loadu_ps(lg + k);
+          vm = _mm256_blendv_ps(vm, v, _mm256_cmp_ps(v, vm, _CMP_GT_OQ));
+        }
+        alignas(32) float tmp[8];
+        _mm256_storeu_ps(tmp, vm);
+        float mf = tmp[0];
+        for (int i = 1; i < 8; ++i) mf = std::max(mf, tmp[i]);
+        mx = (double)mf;
+      }
+    } else if constexpr (std::is_same_v<R, double>) {
+      if (K >= 4) {
+        __m256d vm = _mm256_set1_pd(lg[0]);
+        for (; k + 3 < K; k += 4) {
+          __m256d v = _mm256_loadu_pd(lg + k);
+          vm = _mm256_blendv_pd(vm, v, _mm256_cmp_pd(v, vm, _CMP_GT_OQ));
+        }
+        alignas(32) double tmp[4];
+        _mm256_storeu_pd(tmp, vm);
+        mx = std::max(std::max(tmp[0], tmp[1]), std::max(tmp[2], tmp[3]));
+      }
+    }
+    for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+  }
+  {
+    const __m256d vmx = _mm256_set1_pd(mx);
+    const __m256d inv_ln2 = _mm256_set1_pd(EXP_INV_LN2_128);
+    const __m256d c1 = _mm256_set1_pd(EXP_LN2_128_HI);
+    const __m256d c2 = _mm256_set1_pd(EXP_LN2_128_LO);
+    const __m256d lo_lim = _mm256_set1_pd(-708.0);
+    const __m256d hi_lim = _mm256_set1_pd(709.0);
+    const __m256d k6 = _mm256_set1_pd(1.0 / 720.0);
+    const __m256d k5 = _mm256_set1_pd(1.0 / 120.0);
+    const __m256d k4 = _mm256_set1_pd(1.0 / 24.0);
+    const __m256d k3 = _mm256_set1_pd(1.0 / 6.0);
+    const __m256d k2 = _mm256_set1_pd(0.5);
+    const __m256d cdelta = _mm256_set1_pd(EXP_ZIV_DELTA);
+    const __m256d vtiny = _mm256_set1_pd(0x1p-64);
+    const __m256d vsign = _mm256_set1_pd(-0.0);
+    const __m128i mask127 = _mm_set1_epi32(127);
+
+    uint64_t badLo = 0, badHi = 0;
+    int k = 0;
+    for (; k + 3 < K; k += 4) {
+      __m256d xv;
+      if constexpr (std::is_same_v<R, float>) {
+        xv = _mm256_cvtps_pd(_mm_loadu_ps(lg + k));
+      } else {
+        xv = _mm256_loadu_pd(lg + k);
+      }
+      __m256d x = _mm256_sub_pd(xv, vmx);
+      __m256d rng = _mm256_and_pd(_mm256_cmp_pd(x, lo_lim, _CMP_GT_OQ), _mm256_cmp_pd(x, hi_lim, _CMP_LE_OQ));
+      __m256d bigX = _mm256_cmp_pd(_mm256_andnot_pd(vsign, x), vtiny, _CMP_GE_OQ);
+      __m256d xs = _mm256_and_pd(x, _mm256_and_pd(rng, bigX));
+      __m256d kf = _mm256_round_pd(_mm256_mul_pd(xs, inv_ln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+      __m128i ki = _mm256_cvtpd_epi32(kf);
+      __m128i ji = _mm_and_si128(ki, mask127);
+      __m128i mi = _mm_srai_epi32(ki, 7);
+
+      __m256d r = _mm256_fnmadd_pd(kf, c2, _mm256_fnmadd_pd(kf, c1, xs));
+      r = _mm256_and_pd(r, _mm256_cmp_pd(_mm256_andnot_pd(vsign, r), vtiny, _CMP_GE_OQ));
+      __m256d r2 = _mm256_mul_pd(r, r);
+      __m256d q0 = _mm256_fmadd_pd(r, k3, k2);
+      __m256d q1 = _mm256_fmadd_pd(r2, k6, _mm256_fmadd_pd(r, k5, k4));
+      __m256d poly = _mm256_fmadd_pd(r2, _mm256_fmadd_pd(r2, q1, q0), r);
+
+      __m256d thi = _mm256_i32gather_pd(EXP_T_HI, ji, 8);
+      __m256d tlo = _mm256_i32gather_pd(EXP_T_LO, ji, 8);
+      __m256d tail = _mm256_fmadd_pd(thi, poly, tlo);
+      __m256d delta = _mm256_mul_pd(thi, cdelta);
+      __m256d up = _mm256_add_pd(thi, _mm256_add_pd(tail, delta));
+      __m256d dn = _mm256_add_pd(thi, _mm256_sub_pd(tail, delta));
+
+      __m256d ok = _mm256_and_pd(rng, _mm256_cmp_pd(up, dn, _CMP_EQ_OQ));
+      __m256i exp_add = _mm256_slli_epi64(_mm256_cvtepi32_epi64(mi), 52);
+      __m256d res = _mm256_castsi256_pd(_mm256_add_epi64(_mm256_castpd_si256(up), exp_add));
+      _mm256_storeu_pd(ex + k, res);
+
+      const uint64_t bm = (uint64_t)((~_mm256_movemask_pd(ok)) & 15);
+      if (k < 64) badLo |= (bm << k);
+      else badHi |= (bm << (k - 64));
+    }
+    if constexpr (K_FIXED == 0 || (K_FIXED % 4) != 0) {
+      for (; k < K; ++k) ex[k] = std::exp((double)lg[k] - mx);
+    }
+    while (badLo) { const int idx = ctz64(badLo); badLo &= badLo - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
+    if constexpr (K_FIXED == 0 || K_FIXED > 64) {
+      while (badHi) { const int idx = ctz64(badHi) + 64; badHi &= badHi - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
+    }
+  }
+  return mx;
+}
+#endif
+
+static inline int hwSimdExpMode() noexcept {
+#if RF3_ZIV_EXP_OK && !defined(__CUDACC__)
+#if defined(__AVX512F__)
+  return 2;
+#elif RF3_X86_RUNTIME_AVX512
+  static const int mode = __builtin_cpu_supports("avx512f") ? 2 :
+                          (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+  return mode;
+#elif defined(__AVX2__) && defined(__FMA__)
+  return 1;
+#elif RF3_X86_RUNTIME_AVX2
+  static const int mode = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+  return mode;
+#else
+  return 0;
+#endif
+#else
+  return 0;
+#endif
+}
+
 // 0-ULP bit-identical crossEntropy using Ziv-guarded SIMD exp(double) and branchless auto-vectorized grad updates.
 template <class R, int K_FIXED = 0>
 inline double crossEntropyFast(const R* __restrict__ lg, int K_arg, int bin, double scale, double* __restrict__ g) {
@@ -317,210 +577,22 @@ inline double crossEntropyFast(const R* __restrict__ lg, int K_arg, int bin, dou
   alignas(64) double ex[128];
   double mx = (double)lg[0];
 
-#if RF3_ZIV_EXP_OK && defined(__AVX512F__) && !defined(__CUDACC__)
-  if (std::fegetround() != FE_TONEAREST) {
+#if RF3_ZIV_EXP_OK && !defined(__CUDACC__) && \
+    (RF3_X86_RUNTIME_AVX512 || RF3_X86_RUNTIME_AVX2 || defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__)))
+  const int mode = isRoundNearest() ? hwSimdExpMode() : 0;
+#if RF3_X86_RUNTIME_AVX512 || defined(__AVX512F__)
+  if (mode == 2) {
+    mx = fillExpAvx512<R, K_FIXED>(lg, K, ex);
+  } else
+#endif
+#if RF3_X86_RUNTIME_AVX2 || (defined(__AVX2__) && defined(__FMA__))
+  if (mode == 1) {
+    mx = fillExpAvx2Fma<R, K_FIXED>(lg, K, ex);
+  } else
+#endif
+  {
     for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
     for (int k = 0; k < K; ++k) ex[k] = std::exp((double)lg[k] - mx);
-  } else {
-    {
-      int k = 0;
-      if constexpr (std::is_same_v<R, float>) {
-        if (K >= 16) {
-          __m512 vm = _mm512_set1_ps(lg[0]);
-          for (; k + 15 < K; k += 16) {
-            __m512 v = _mm512_loadu_ps(lg + k);
-            vm = _mm512_mask_mov_ps(vm, _mm512_cmp_ps_mask(v, vm, _CMP_GT_OQ), v);
-          }
-          alignas(64) float tmp[16];
-          _mm512_store_ps(tmp, vm);
-          float mf = tmp[0];
-          for (int i = 1; i < 16; ++i) mf = std::max(mf, tmp[i]);
-          mx = (double)mf;
-        }
-      } else if constexpr (std::is_same_v<R, double>) {
-        if (K >= 8) {
-          __m512d vm = _mm512_set1_pd(lg[0]);
-          for (; k + 7 < K; k += 8) {
-            __m512d v = _mm512_loadu_pd(lg + k);
-            vm = _mm512_mask_mov_pd(vm, _mm512_cmp_pd_mask(v, vm, _CMP_GT_OQ), v);
-          }
-          alignas(64) double tmp[8];
-          _mm512_store_pd(tmp, vm);
-          mx = tmp[0];
-          for (int i = 1; i < 8; ++i) mx = std::max(mx, tmp[i]);
-        }
-      }
-      for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
-    }
-    {
-      const __m512d vmx = _mm512_set1_pd(mx);
-      const __m512d inv_ln2 = _mm512_set1_pd(EXP_INV_LN2_128);
-      const __m512d c1 = _mm512_set1_pd(EXP_LN2_128_HI);
-      const __m512d c2 = _mm512_set1_pd(EXP_LN2_128_LO);
-      const __m512d lo_lim = _mm512_set1_pd(-708.0);
-      const __m512d hi_lim = _mm512_set1_pd(709.0);
-      const __m512d k6 = _mm512_set1_pd(1.0 / 720.0);
-      const __m512d k5 = _mm512_set1_pd(1.0 / 120.0);
-      const __m512d k4 = _mm512_set1_pd(1.0 / 24.0);
-      const __m512d k3 = _mm512_set1_pd(1.0 / 6.0);
-      const __m512d k2 = _mm512_set1_pd(0.5);
-      const __m512d cdelta = _mm512_set1_pd(EXP_ZIV_DELTA);
-      const __m512d vtiny = _mm512_set1_pd(0x1p-64);
-      const __m512i vabs_mask = _mm512_set1_epi64(0x7fffffffffffffffLL);
-      const __m512i mask127 = _mm512_set1_epi32(127);
-
-      uint64_t badLo = 0, badHi = 0;
-      int k = 0;
-      for (; k + 7 < K; k += 8) {
-        __m512d xv;
-        if constexpr (std::is_same_v<R, float>) {
-          xv = _mm512_cvtps_pd(_mm256_loadu_ps(lg + k));
-        } else {
-          xv = _mm512_loadu_pd(lg + k);
-        }
-        __m512d x = _mm512_sub_pd(xv, vmx);
-        __mmask8 rng = _mm512_cmp_pd_mask(x, lo_lim, _CMP_GT_OQ) & _mm512_cmp_pd_mask(x, hi_lim, _CMP_LE_OQ);
-        __m512d ax = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(x), vabs_mask));
-        __mmask8 bigX = _mm512_cmp_pd_mask(ax, vtiny, _CMP_GE_OQ);
-        __m512d xs = _mm512_maskz_mov_pd(rng & bigX, x);
-        __m512d kf = _mm512_roundscale_pd(_mm512_mul_pd(xs, inv_ln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        __m512i ki = _mm512_castsi256_si512(_mm512_cvtpd_epi32(kf));
-        __m256i ji = _mm512_castsi512_si256(_mm512_and_si512(ki, mask127));
-        __m256i mi = _mm512_castsi512_si256(_mm512_srai_epi32(ki, 7));
-
-        __m512d r = _mm512_fnmadd_pd(kf, c2, _mm512_fnmadd_pd(kf, c1, xs));
-        __m512d ar = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(r), vabs_mask));
-        r = _mm512_maskz_mov_pd(_mm512_cmp_pd_mask(ar, vtiny, _CMP_GE_OQ), r);
-        __m512d r2 = _mm512_mul_pd(r, r);
-        __m512d q0 = _mm512_fmadd_pd(r, k3, k2);
-        __m512d q1 = _mm512_fmadd_pd(r2, k6, _mm512_fmadd_pd(r, k5, k4));
-        __m512d poly = _mm512_fmadd_pd(r2, _mm512_fmadd_pd(r2, q1, q0), r);
-
-        __m512d thi = _mm512_i32gather_pd(ji, EXP_T_HI, 8);
-        __m512d tlo = _mm512_i32gather_pd(ji, EXP_T_LO, 8);
-        __m512d tail = _mm512_fmadd_pd(thi, poly, tlo);
-        __m512d delta = _mm512_mul_pd(thi, cdelta);
-        __m512d up = _mm512_add_pd(thi, _mm512_add_pd(tail, delta));
-        __m512d dn = _mm512_add_pd(thi, _mm512_sub_pd(tail, delta));
-
-        __mmask8 ok = rng & _mm512_cmp_pd_mask(up, dn, _CMP_EQ_OQ);
-        __m512i exp_add = _mm512_slli_epi64(_mm512_cvtepi32_epi64(mi), 52);
-        __m512d res = _mm512_castsi512_pd(_mm512_add_epi64(_mm512_castpd_si512(up), exp_add));
-        _mm512_store_pd(ex + k, res);
-
-        const uint8_t bm = (uint8_t)(~ok);
-        if (k < 64) badLo |= ((uint64_t)bm << k);
-        else badHi |= ((uint64_t)bm << (k - 64));
-      }
-      if constexpr (K_FIXED == 0 || (K_FIXED % 8) != 0) {
-        for (; k < K; ++k) ex[k] = std::exp((double)lg[k] - mx);
-      }
-      while (badLo) { const int idx = ctz64(badLo); badLo &= badLo - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
-      if constexpr (K_FIXED == 0 || K_FIXED > 64) {
-        while (badHi) { const int idx = ctz64(badHi) + 64; badHi &= badHi - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
-      }
-    }
-  }
-#elif RF3_ZIV_EXP_OK && defined(__AVX2__) && defined(__FMA__) && !defined(__CUDACC__)
-  if (std::fegetround() != FE_TONEAREST) {
-    for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
-    for (int k = 0; k < K; ++k) ex[k] = std::exp((double)lg[k] - mx);
-  } else {
-    {
-      int k = 0;
-      if constexpr (std::is_same_v<R, float>) {
-        if (K >= 8) {
-          __m256 vm = _mm256_set1_ps(lg[0]);
-          for (; k + 7 < K; k += 8) {
-            __m256 v = _mm256_loadu_ps(lg + k);
-            vm = _mm256_blendv_ps(vm, v, _mm256_cmp_ps(v, vm, _CMP_GT_OQ));
-          }
-          alignas(32) float tmp[8];
-          _mm256_store_ps(tmp, vm);
-          float mf = tmp[0];
-          for (int i = 1; i < 8; ++i) mf = std::max(mf, tmp[i]);
-          mx = (double)mf;
-        }
-      } else if constexpr (std::is_same_v<R, double>) {
-        if (K >= 4) {
-          __m256d vm = _mm256_set1_pd(lg[0]);
-          for (; k + 3 < K; k += 4) {
-            __m256d v = _mm256_loadu_pd(lg + k);
-            vm = _mm256_blendv_pd(vm, v, _mm256_cmp_pd(v, vm, _CMP_GT_OQ));
-          }
-          alignas(32) double tmp[4];
-          _mm256_store_pd(tmp, vm);
-          mx = std::max(std::max(tmp[0], tmp[1]), std::max(tmp[2], tmp[3]));
-        }
-      }
-      for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
-    }
-    {
-      const __m256d vmx = _mm256_set1_pd(mx);
-      const __m256d inv_ln2 = _mm256_set1_pd(EXP_INV_LN2_128);
-      const __m256d c1 = _mm256_set1_pd(EXP_LN2_128_HI);
-      const __m256d c2 = _mm256_set1_pd(EXP_LN2_128_LO);
-      const __m256d lo_lim = _mm256_set1_pd(-708.0);
-      const __m256d hi_lim = _mm256_set1_pd(709.0);
-      const __m256d k6 = _mm256_set1_pd(1.0 / 720.0);
-      const __m256d k5 = _mm256_set1_pd(1.0 / 120.0);
-      const __m256d k4 = _mm256_set1_pd(1.0 / 24.0);
-      const __m256d k3 = _mm256_set1_pd(1.0 / 6.0);
-      const __m256d k2 = _mm256_set1_pd(0.5);
-      const __m256d cdelta = _mm256_set1_pd(EXP_ZIV_DELTA);
-      const __m256d vtiny = _mm256_set1_pd(0x1p-64);
-      const __m256d vsign = _mm256_set1_pd(-0.0);
-      const __m128i mask127 = _mm_set1_epi32(127);
-
-      uint64_t badLo = 0, badHi = 0;
-      int k = 0;
-      for (; k + 3 < K; k += 4) {
-        __m256d xv;
-        if constexpr (std::is_same_v<R, float>) {
-          xv = _mm256_cvtps_pd(_mm_loadu_ps(lg + k));
-        } else {
-          xv = _mm256_loadu_pd(lg + k);
-        }
-        __m256d x = _mm256_sub_pd(xv, vmx);
-        __m256d rng = _mm256_and_pd(_mm256_cmp_pd(x, lo_lim, _CMP_GT_OQ), _mm256_cmp_pd(x, hi_lim, _CMP_LE_OQ));
-        __m256d bigX = _mm256_cmp_pd(_mm256_andnot_pd(vsign, x), vtiny, _CMP_GE_OQ);
-        __m256d xs = _mm256_and_pd(x, _mm256_and_pd(rng, bigX));
-        __m256d kf = _mm256_round_pd(_mm256_mul_pd(xs, inv_ln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        __m128i ki = _mm256_cvtpd_epi32(kf);
-        __m128i ji = _mm_and_si128(ki, mask127);
-        __m128i mi = _mm_srai_epi32(ki, 7);
-
-        __m256d r = _mm256_fnmadd_pd(kf, c2, _mm256_fnmadd_pd(kf, c1, xs));
-        r = _mm256_and_pd(r, _mm256_cmp_pd(_mm256_andnot_pd(vsign, r), vtiny, _CMP_GE_OQ));
-        __m256d r2 = _mm256_mul_pd(r, r);
-        __m256d q0 = _mm256_fmadd_pd(r, k3, k2);
-        __m256d q1 = _mm256_fmadd_pd(r2, k6, _mm256_fmadd_pd(r, k5, k4));
-        __m256d poly = _mm256_fmadd_pd(r2, _mm256_fmadd_pd(r2, q1, q0), r);
-
-        __m256d thi = _mm256_i32gather_pd(EXP_T_HI, ji, 8);
-        __m256d tlo = _mm256_i32gather_pd(EXP_T_LO, ji, 8);
-        __m256d tail = _mm256_fmadd_pd(thi, poly, tlo);
-        __m256d delta = _mm256_mul_pd(thi, cdelta);
-        __m256d up = _mm256_add_pd(thi, _mm256_add_pd(tail, delta));
-        __m256d dn = _mm256_add_pd(thi, _mm256_sub_pd(tail, delta));
-
-        __m256d ok = _mm256_and_pd(rng, _mm256_cmp_pd(up, dn, _CMP_EQ_OQ));
-        __m256i exp_add = _mm256_slli_epi64(_mm256_cvtepi32_epi64(mi), 52);
-        __m256d res = _mm256_castsi256_pd(_mm256_add_epi64(_mm256_castpd_si256(up), exp_add));
-        _mm256_store_pd(ex + k, res);
-
-        const uint64_t bm = (uint64_t)((~_mm256_movemask_pd(ok)) & 15);
-        if (k < 64) badLo |= (bm << k);
-        else badHi |= (bm << (k - 64));
-      }
-      if constexpr (K_FIXED == 0 || (K_FIXED % 4) != 0) {
-        for (; k < K; ++k) ex[k] = std::exp((double)lg[k] - mx);
-      }
-      while (badLo) { const int idx = ctz64(badLo); badLo &= badLo - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
-      if constexpr (K_FIXED == 0 || K_FIXED > 64) {
-        while (badHi) { const int idx = ctz64(badHi) + 64; badHi &= badHi - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
-      }
-    }
   }
 #elif RF3_ZIV_EXP_OK && defined(__ARM_NEON) && defined(__aarch64__) && !defined(__CUDACC__)
   if (std::fegetround() != FE_TONEAREST) {

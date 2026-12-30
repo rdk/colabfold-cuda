@@ -8,6 +8,9 @@
 #ifndef LF_GRIDIN8H_SM89
 #define LF_GRIDIN8H_SM89 0
 #endif
+#ifndef LF_GIN8H_SEER_SM12
+#define LF_GIN8H_SEER_SM12 0
+#endif
 #if LF_GRIDIN8H_SM12 || LF_GRIDIN8H_SM89
 #include <cstdint>
 #include <cstddef>
@@ -27,5 +30,13 @@ void launch(bool pairBf16, const float* pair, const float* lnScale, const float*
             const float inv[3], half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads,
             int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t wRows, bool noGate, unsigned* pvOvf,
             float q8s, cudaStream_t stream);      // q8s: q in e4m3 times q8s (fusedtriangle.cuh's GRID_Q8), 0: f16
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
+// 0-ULP fused 64-token Seer Q/K mean writer inside gridIn8hSm12K (VT=true, sm_120/sm_121)
+bool readySeer(int cc);
+void launchSeer(bool pairBf16, const float* pair, const float* lnScale, const float* lnOffset, const uint8_t* W8, const half* Wq,
+                const float inv[3], half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads,
+                int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t wRows, bool noGate, unsigned* pvOvf,
+                float q8s, half* seerQ, half* seerK, float seerQs, cudaStream_t stream);
+#endif
 }  // namespace gin8h12
 #endif

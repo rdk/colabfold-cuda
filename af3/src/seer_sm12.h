@@ -17,3 +17,15 @@
 #ifndef LF_FL8_SP_SEER_SM12_MODELS
 #define LF_FL8_SP_SEER_SM12_MODELS 7  // 1 OpenBind-0, 2 Boltz-2, 4 RoseTTAFold3
 #endif
+
+namespace seer {
+
+constexpr bool sm12AutoEligible(int cc, int n, bool modelAllowed) {
+  return cc == 120 && modelAllowed && n >= 961;
+}
+
+constexpr bool sm12ExplicitEligible(int cc, int mode, bool modelAllowed) {
+  return mode != 0 && (cc == 120 || cc == 121) && (modelAllowed || mode >= 2);
+}
+
+}  // namespace seer

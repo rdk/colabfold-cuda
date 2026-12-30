@@ -64,6 +64,12 @@
 #ifndef LF_OFOLD_FLASH80_W6_RR2
 #define LF_OFOLD_FLASH80_W6_RR2 1
 #endif
+#ifndef LF_OFOLD_FLASH80_W6_RR2_1CTA
+#define LF_OFOLD_FLASH80_W6_RR2_1CTA 0
+#endif
+#if LF_OFOLD_FLASH80_W6_RR2_1CTA < 0 || LF_OFOLD_FLASH80_W6_RR2_1CTA > 1
+#error "LF_OFOLD_FLASH80_W6_RR2_1CTA must be 0 or 1"
+#endif
 #ifndef LF_OFOLD_FLASH80_W6_CERT
 #define LF_OFOLD_FLASH80_W6_CERT 0
 #endif
@@ -84,6 +90,80 @@
 #include <cuda_fp16.h>
 
 namespace ofoldFlash80 {
+
+#if LF_OFOLD_FLASH80_V2
+struct AttnP16 {
+  const half *q, *k, *v;
+  const half *g;        // optional gate [B*Lq, ldg]
+  const float *qBias;   // optional [H*D] bias added to Q in prologue before scaleLog2e
+  half *oH;             // FP16 output [B*Lq, ldo] (when non-null)
+  float *oF;            // FP32 output [B*Lq, ldo] (when oH == nullptr)
+  int B, Lq, Lk, H, D;
+  long long ldq, ldk, ldv, ldg, ldo;
+  const half *biasH;    // head-major pre-scaled (* kLog2e) [bP, H, Lq, bQ], bK == 1, bQ multiple of 8
+  int bP;
+  long long bB, bH, bQ;
+  const float *mask;    // optional row-indep mask [mP, Lk] (mQ == 0, mK == 1)
+  int mP;
+  long long mB;
+};
+#endif
+
+#if defined(LF_AF3_MAIN_TU)
+
+bool tu_ready(cudaStream_t stream);
+bool tu_tryLaunch(const ofo::AttnP& p, cudaStream_t stream);
+inline bool ready() { return tu_ready(STREAM); }
+inline bool tryLaunch(const ofo::AttnP& p) { return tu_tryLaunch(p, STREAM); }
+
+#if LF_OFOLD_FLASH80_V2
+bool tu_readyV2(cudaStream_t stream, bool w6Attn);
+bool tu_readySparse(cudaStream_t stream);
+bool tu_tryLaunch16(const AttnP16& p, cudaStream_t stream, bool w6Attn, bool sparseAllow,
+                    void* (*allocFn)(size_t), void (*freeFn)(void*));
+void tu_biasTransposeScaleH(half* dst, const half* src, int B, int Lq, int Lk, int H, int LkPad, cudaStream_t stream);
+void tu_biasTransposeScaleF(half* dst, const float* src, int B, int Lq, int Lk, int H, int LkPad, cudaStream_t stream);
+
+inline bool readyV2() {
+#if LF_OFOLD_MOE_LP
+  return tu_readyV2(STREAM, ofo::OFOLD_W6_ATTN);
+#else
+  return tu_readyV2(STREAM, false);
+#endif
+}
+inline bool readySparse() { return tu_readySparse(STREAM); }
+inline bool canLaunch16(int B, int Lq, int Lk, int H, int D,
+                        long long ldq, long long ldk, long long ldv, long long ldg, long long ldo) {
+  if (B <= 0 || Lq <= 0 || Lk <= 0 || H <= 0 || H > 32) return false;
+  if (B > 65535 || H > 65535 || Lq > 65535 * 16) return false;
+  if ((size_t)B * (size_t)((Lq + 15) / 16) > 0x7fffffffu) return false;
+  if (D != 32 && D != 48 && D != 64) return false;
+  if (((ldq | ldk | ldv | ldg | ldo) & 7) != 0) return false;
+  return readyV2();
+}
+inline void* tuAllocTmp(size_t bytes) { return ofo::tmp<uint8_t>(bytes); }
+inline void tuFreeTmp(void* ptr) { ofo::fr(ptr); }
+inline bool tryLaunch16(const AttnP16& p) {
+#if LF_OFOLD_MOE_LP
+  return tu_tryLaunch16(p, STREAM, ofo::OFOLD_W6_ATTN, sparseAllowed(), tuAllocTmp, tuFreeTmp);
+#else
+  return tu_tryLaunch16(p, STREAM, false, sparseAllowed(), tuAllocTmp, tuFreeTmp);
+#endif
+}
+template <class TSrc>
+inline void biasTransposeScale(half* dst, const TSrc* src, int B, int Lq, int Lk, int H, int LkPad) {
+  if constexpr (std::is_same_v<TSrc, half>) tu_biasTransposeScaleH(dst, src, B, Lq, Lk, H, LkPad, STREAM);
+  else tu_biasTransposeScaleF(dst, src, B, Lq, Lk, H, LkPad, STREAM);
+}
+#endif  // LF_OFOLD_FLASH80_V2
+
+#else  // !LF_AF3_MAIN_TU
+
+#if defined(LF_OFOLD_FLASH80_TU)
+#define LF_OFOLD_FLASH80_INLINE static inline
+#else
+#define LF_OFOLD_FLASH80_INLINE inline
+#endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
@@ -673,11 +753,11 @@ ofoldFlash80K(ofo::AttnP p) {
 }
 
 #if LF_OFOLD_FLASH80_V2
-inline bool readyV2();
+LF_OFOLD_FLASH80_INLINE bool readyV2();
 #endif
 
 // Rule 5 (loaded-code portability): probe cudaFuncGetAttributes ptxVersion >= 80 outside capture.
-inline bool ready() {
+LF_OFOLD_FLASH80_INLINE bool ready() {
   static LF_TLS int state = -1;
   if (state >= 0) return state == 1;
   if (capturingNow()) return false;
@@ -697,7 +777,7 @@ inline bool ready() {
 }
 
 template <int DP>
-inline void launchDP(const ofo::AttnP& p) {
+LF_OFOLD_FLASH80_INLINE void launchDP(const ofo::AttnP& p) {
   int warps;
   if (p.Lq <= 16) {
     warps = 1;
@@ -726,7 +806,7 @@ inline void launchDP(const ofo::AttnP& p) {
   }
 }
 
-inline bool tryLaunch(const ofo::AttnP& p) {
+LF_OFOLD_FLASH80_INLINE bool tryLaunch(const ofo::AttnP& p) {
   if (p.D <= 0 || p.D > 64 || p.Lk <= 0 || p.Lq <= 0 || p.B <= 0 || p.H <= 0) return false;
   if (p.B > 65535 || p.H > 65535 || p.Lq > 65535 * 16) return false;
   if ((p.biasH || p.bias) && p.bP <= 0) return false;
@@ -754,21 +834,7 @@ inline bool tryLaunch(const ofo::AttnP& p) {
 //           lazy hRise=2.0 rescale + simultaneous MT=2 K/V reuse + strict NaN/Inf epilogue
 //   - Fused sigmoid(gH) * o -> half* oH epilogue (kills mulSigVec4K/mulSigToHalf/toHalf)
 // ============================================================================
-struct AttnP16 {
-  const half *q, *k, *v;
-  const half *g;        // optional gate [B*Lq, ldg]
-  const float *qBias;   // optional [H*D] bias added to Q in prologue before scaleLog2e
-  half *oH;             // FP16 output [B*Lq, ldo] (when non-null)
-  float *oF;            // FP32 output [B*Lq, ldo] (when oH == nullptr)
-  int B, Lq, Lk, H, D;
-  long long ldq, ldk, ldv, ldg, ldo;
-  const half *biasH;    // head-major pre-scaled (* kLog2e) [bP, H, Lq, bQ], bK == 1, bQ multiple of 8
-  int bP;
-  long long bB, bH, bQ;
-  const float *mask;    // optional row-indep mask [mP, Lk] (mQ == 0, mK == 1)
-  int mP;
-  long long mB;
-};
+// (AttnP16 is defined at the top of namespace ofoldFlash80 so LF_AF3_MAIN_TU and ofold_flash80_tu.cu share it.)
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
@@ -1061,7 +1127,7 @@ biasTransposeScaleK(half* __restrict__ dst, const TSrc* __restrict__ src,
 }
 
 template <class TSrc>
-inline void biasTransposeScale(half* dst, const TSrc* src, int B, int Lq, int Lk, int H, int LkPad) {
+LF_OFOLD_FLASH80_INLINE void biasTransposeScale(half* dst, const TSrc* src, int B, int Lq, int Lk, int H, int LkPad) {
   if (!B || !Lq || !Lk || !H) return;
   dim3 grid((LkPad + 31) / 32, Lq, B);
   if constexpr (std::is_same_v<TSrc, half>) {
@@ -3241,7 +3307,7 @@ ofoldFlash80Sparse32K(ofoldFlash80::AttnP16 p,
 #endif  // __CUDA_ARCH__ >= 800
 }
 
-inline bool readySparse() {
+LF_OFOLD_FLASH80_INLINE bool readySparse() {
   static LF_TLS int state = -1;
   if (state >= 0) return state == 1;
   if (capturingNow()) return false;
@@ -3261,7 +3327,7 @@ inline bool readySparse() {
 }
 
 template <bool HAS_MASK>
-inline bool tryLaunchSparse32(const AttnP16& p) {
+LF_OFOLD_FLASH80_INLINE bool tryLaunchSparse32(const AttnP16& p) {
   if (!sparseAllowed()) return false;
   if (p.D != 32 || p.Lq < LF_OFOLD_FLASH80_SPARSE_MIN_N || p.Lk < LF_OFOLD_FLASH80_SPARSE_MIN_N) return false;
   const int nkBlk = (p.Lk + SP_KB - 1) / SP_KB;
@@ -7153,7 +7219,7 @@ localAtomFlash80W6K(ofoldFlash80::AttnP16 p, int nw) {
 #endif
 }
 
-inline bool useW6FlashNow() {
+LF_OFOLD_FLASH80_INLINE bool useW6FlashNow() {
 #if LF_OFOLD_MOE_LP
   return ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6) || (ofo::OFOLD_W6_ATTN && ofo::currentDeviceCc() >= 80);
 #else
@@ -7162,7 +7228,7 @@ inline bool useW6FlashNow() {
 }
 
 #if LF_OFOLD_MOE_LP
-inline bool readyW6RR2_48K() {
+LF_OFOLD_FLASH80_INLINE bool readyW6RR2_48K() {
   int dev = 0, perSm = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
   static LF_TLS int state[64] = {};
@@ -7197,7 +7263,7 @@ inline bool readyW6RR2_48K() {
 #endif
 
 // Static hardware capability probe for 64 KB RR=2 kernels (>= 2 CTAs/SM on 164 KB sm_80).
-inline bool readyW6RR2() {
+LF_OFOLD_FLASH80_INLINE bool readyW6RR2() {
 #if LF_OFOLD_MOE_LP
   int dev = 0, perSm = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
@@ -7206,7 +7272,7 @@ inline bool readyW6RR2() {
   if (state != 0) return state > 0;
   if (capturingNow()) return false;
   if (cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess ||
-      (size_t)perSm < (size_t)2 * 65536u) {
+      (size_t)perSm < (size_t)(LF_OFOLD_FLASH80_W6_RR2_1CTA ? 1 : 2) * 65536u) {
     cudaGetLastError();
     state = -1;
     return false;
@@ -7256,7 +7322,7 @@ inline bool readyW6RR2() {
   int dev = 0, perSm = 0;
   if (cudaGetDevice(&dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess ||
-      (size_t)perSm < (size_t)2 * 65536u) {
+      (size_t)perSm < (size_t)(LF_OFOLD_FLASH80_W6_RR2_1CTA ? 1 : 2) * 65536u) {
     cudaGetLastError();
     state = 0;
     return false;
@@ -7305,7 +7371,7 @@ inline bool readyW6RR2() {
 #endif  // LF_OFOLD_FLASH80_W6
 
 // Rule 5 (loaded-code portability): probe cudaFuncGetAttributes ptxVersion >= 80 outside capture.
-inline bool readyV2() {
+LF_OFOLD_FLASH80_INLINE bool readyV2() {
 #if LF_OFOLD_MOE_LP
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
@@ -7409,7 +7475,7 @@ inline bool readyV2() {
   return state == 1;
 }
 
-inline bool canLaunch16(int B, int Lq, int Lk, int H, int D,
+LF_OFOLD_FLASH80_INLINE bool canLaunch16(int B, int Lq, int Lk, int H, int D,
                         long long ldq, long long ldk, long long ldv, long long ldg, long long ldo) {
   if (B <= 0 || Lq <= 0 || Lk <= 0 || H <= 0 || H > 32) return false;
   if (B > 65535 || H > 65535 || Lq > 65535 * 16) return false;
@@ -7420,7 +7486,7 @@ inline bool canLaunch16(int B, int Lq, int Lk, int H, int D,
 }
 
 template <bool HAS_MASK>
-inline void launch16Masked(const AttnP16& p) {
+LF_OFOLD_FLASH80_INLINE void launch16Masked(const AttnP16& p) {
 #if LF_OFOLD_FLASH80_V4 || LF_OFOLD_FLASH80_W6
   auto makeGrid = [&](int bq) -> dim3 {
     const unsigned nq = (unsigned)((p.Lq + bq - 1) / bq);
@@ -7687,7 +7753,7 @@ inline void launch16Masked(const AttnP16& p) {
   }
 }
 
-inline bool tryLaunch16(const AttnP16& p) {
+LF_OFOLD_FLASH80_INLINE bool tryLaunch16(const AttnP16& p) {
   if (!p.biasH || (!p.oH && !p.oF)) return false;
   if ((p.bQ & 7) != 0) return false;
   if (!canLaunch16(p.B, p.Lq, p.Lk, p.H, p.D, p.ldq, p.ldk, p.ldv, p.g ? p.ldg : 0, p.ldo)) return false;
@@ -7701,6 +7767,9 @@ inline bool tryLaunch16(const AttnP16& p) {
 }
 
 #endif  // LF_OFOLD_FLASH80_V2
+
+#undef LF_OFOLD_FLASH80_INLINE
+#endif  // !LF_AF3_MAIN_TU
 
 }  // namespace ofoldFlash80
 

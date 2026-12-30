@@ -14,6 +14,7 @@
 #include <functional>
 #endif
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <string>
 #include <vector>
@@ -1017,42 +1018,41 @@ inline bool run(float* pair, size_t P, int C, int I, const std::string& Tn) {
 // eliminates per-block synchronous D2H/CPU/H2D weight quantization stalls while remaining bit-exact.
 // Requires blockDim.x to be a positive multiple of 32 (up to 1024).
 __global__ void ef2AbsMaxF32K(const float* __restrict__ x, size_t n, unsigned* __restrict__ out) {
-  float mx = 0.f;
+  unsigned mx = 0u;
   const size_t tid0 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t stride = (size_t)gridDim.x * blockDim.x;
   if ((n & 3) == 0 && (((uintptr_t)x & 15) == 0)) {
-    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const uint4* x4 = reinterpret_cast<const uint4*>(x);
     const size_t n4 = n >> 2;
     for (size_t i = tid0; i < n4; i += stride) {
-      float4 v = __ldg(x4 + i);
-      if (!isnan(v.x)) mx = fmaxf(mx, fabsf(v.x));
-      if (!isnan(v.y)) mx = fmaxf(mx, fabsf(v.y));
-      if (!isnan(v.z)) mx = fmaxf(mx, fabsf(v.z));
-      if (!isnan(v.w)) mx = fmaxf(mx, fabsf(v.w));
+      uint4 v = __ldg(x4 + i);
+      mx = max(mx, v.x & 0x7fffffffu);
+      mx = max(mx, v.y & 0x7fffffffu);
+      mx = max(mx, v.z & 0x7fffffffu);
+      mx = max(mx, v.w & 0x7fffffffu);
     }
   } else {
     for (size_t i = tid0; i < n; i += stride) {
-      float v = __ldg(x + i);
-      if (!isnan(v)) mx = fmaxf(mx, fabsf(v));
+      mx = max(mx, __float_as_uint(__ldg(x + i)) & 0x7fffffffu);
     }
   }
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nWarps = blockDim.x >> 5;
   #pragma unroll
-  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-  __shared__ float sm[32];
+  for (int o = 16; o > 0; o >>= 1) mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  __shared__ unsigned sm[32];
   if (lane == 0) sm[warp] = mx;
   __syncthreads();
   if (warp == 0) {
-    float v = lane < nWarps ? sm[lane] : 0.f;
+    unsigned v = lane < nWarps ? sm[lane] : 0u;
     #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-    if (lane == 0 && v > 0.f) atomicMax(out, __float_as_uint(v));
+    for (int o = 16; o > 0; o >>= 1) v = max(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if (lane == 0 && v != 0u) atomicMax(out, v);
   }
 }
 
 // Requires blockDim.x to be a positive multiple of 32 (up to 1024).
 __global__ void ef2AbsMaxHalfK(const half* __restrict__ x, size_t n, unsigned* __restrict__ out) {
-  float mx = 0.f;
+  unsigned mx = 0u;
   const size_t tid0 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t stride = (size_t)gridDim.x * blockDim.x;
   if ((n & 7) == 0 && (((uintptr_t)x & 15) == 0)) {
@@ -1063,29 +1063,46 @@ __global__ void ef2AbsMaxHalfK(const half* __restrict__ x, size_t n, unsigned* _
       unsigned w[4] = {u.x, u.y, u.z, u.w};
       #pragma unroll
       for (int k = 0; k < 4; ++k) {
-        float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w[k]));
-        if (!isnan(f.x)) mx = fmaxf(mx, fabsf(f.x));
-        if (!isnan(f.y)) mx = fmaxf(mx, fabsf(f.y));
+        mx = max(mx, w[k] & 0x7fffu);
+        mx = max(mx, (w[k] >> 16) & 0x7fffu);
       }
     }
   } else {
     for (size_t i = tid0; i < n; i += stride) {
-      float v = __half2float(__ldg(x + i));
-      if (!isnan(v)) mx = fmaxf(mx, fabsf(v));
+      mx = max(mx, (unsigned)(__half_as_ushort(__ldg(x + i)) & 0x7fffu));
     }
   }
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nWarps = blockDim.x >> 5;
   #pragma unroll
-  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-  __shared__ float sm[32];
+  for (int o = 16; o > 0; o >>= 1) mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  __shared__ unsigned sm[32];
   if (lane == 0) sm[warp] = mx;
   __syncthreads();
   if (warp == 0) {
-    float v = lane < nWarps ? sm[lane] : 0.f;
+    unsigned v = lane < nWarps ? sm[lane] : 0u;
     #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-    if (lane == 0 && v > 0.f) atomicMax(out, __float_as_uint(v));
+    for (int o = 16; o > 0; o >>= 1) v = max(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if (lane == 0 && v != 0u) {
+      const unsigned fbits = (v >= 0x7c00u)
+          ? (v == 0x7c00u ? 0x7f800000u : 0x7fc00000u)
+          : __float_as_uint(__half2float(__ushort_as_half((unsigned short)v)));
+      atomicMax(out, fbits);
+    }
   }
+}
+
+// NAEV95 (colabfold-agents#54#issuecomment-8222362722): 448.f / amax overflows to +Inf for
+// 0 < amax <= 0x1.cp-120f (448 * 2^-128), turning 0 * (+Inf) into NaN (0x7f) and nonzero
+// weights into +/-Inf (saturated by __nv_fp8_e4m3 SATFINITE to finite +/-448, with invS=0).
+// Avoid the division in that tiny range by returning FLT_MAX (|w * FLT_MAX| <= 448.f,
+// invS = 1.f / FLT_MAX finite). Propagate non-finite amax (NaN, +/-Inf, or finite W1
+// overflowing half to +/-Inf) as qNaN so both packed E4M3 weights (0x7f) and invS (1.f / sc)
+// become NaN instead of saturating to finite +/-448 with a finite scale.
+inline float ef2QuantScale(float amax) {
+  if (!std::isfinite(amax)) return std::numeric_limits<float>::quiet_NaN();
+  if (!(amax > 0.f)) return 1.f;
+  if (amax <= 0x1.cp-120f) return std::numeric_limits<float>::max();
+  return 448.f / amax;
 }
 
 // Coalesced 32x32 SMEM transpose + FP8 e4m3 quantize: w2[I][C] (f32) -> t[C][I] (e4m3).
@@ -1261,7 +1278,7 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
         CK(cudaStreamSynchronize(STREAM));
         if (needW8) {
           float amax = 0.f; memcpy(&amax, &hBits[0], 4);
-          const float sc = amax > 0.f ? 448.f / amax : 1.f;
+          const float sc = ef2QuantScale(amax);
           F8* d = wpool<F8>((size_t)C * I);
           if (I > 0 && C > 0) {
             ef2QuantTransposeF32ToF8K<<<dim3((unsigned)((C + 31) / 32), (unsigned)((I + 31) / 32)), dim3(32, 8), 0, STREAM>>>(
@@ -1271,7 +1288,7 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
         }
         if (needW1q) {
           float amax = 0.f; memcpy(&amax, &hBits[1], 4);
-          const float sc = amax > 0.f ? 448.f / amax : 1.f;
+          const float sc = ef2QuantScale(amax);
           F8* d = wpool<F8>((size_t)C * 2 * I);
           if (I > 0 && C > 0) {
             ef2QuantPackW1ToF8K<<<dim3((unsigned)((I / tf8::NC) * 2), (unsigned)((C + 31) / 32)), dim3(32, 8), 0, STREAM>>>(

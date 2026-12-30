@@ -83,13 +83,21 @@ __device__ __forceinline__ bool bad(uint32_t u) { return (u & 0x7C00u) == 0x7C00
 // only (out, kv8 from wlo); every row's LN, and its bias where `bias` - gridInK's arguments. steps: 5, or 3 without the gate
 // VT: v into vt8 in flash8's transposed form, 16 bytes a store - gridInK's VT16: whole grid rows, a warp's tile 16 aligned keys
 // of one of them (its last tile short), so a grid row is ceil(n / 16) tiles
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
+template <class PT, bool VT, bool SEER = false>
+#else
 template <class PT, bool VT>
+#endif
 __global__ void __launch_bounds__(256, 2)
 gridIn8hSm12K(const float* __restrict__ pair, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
               const uint8_t* __restrict__ W8, const half* __restrict__ Wq, float inv0, float inv1, float inv2,
               half* __restrict__ out, int n, unsigned q0, unsigned rows, bool tr, const half* __restrict__ Wb,
               half* __restrict__ bias, int heads, int stride, bool swap, uint8_t* __restrict__ kv8, uint8_t* __restrict__ vt8,
-              unsigned wlo, unsigned wRows, int steps, unsigned* __restrict__ pvOvf, float q8s) {   // q8s: q e4m3 at the head of its row, times q8s (GRID_Q8); 0: f16
+              unsigned wlo, unsigned wRows, int steps, unsigned* __restrict__ pvOvf, float q8s
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
+              , half* __restrict__ seerQ = nullptr, half* __restrict__ seerK = nullptr, float seerQs = 0.f
+#endif
+              ) {   // q8s: q e4m3 at the head of its row, times q8s (GRID_Q8); 0: f16
 #if GIN8H12_DEVICE
   constexpr int C = 128, NQ = 512, WQ = NQ / 4, KS = C / 16, ST = 16384;
   constexpr float L2E = 1.4426950408889634f;        // (= flash.cuh's LOG2E, gridInK's bias scale)
@@ -97,6 +105,11 @@ gridIn8hSm12K(const float* __restrict__ pair, const float* __restrict__ lnScale,
   extern __shared__ __align__(16) unsigned char gin8hSm[];
   const int tid = (int)threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, tig = lane & 3;
   const uint32_t sb = (uint32_t)__cvta_generic_to_shared(gin8hSm);
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
+  constexpr bool DO_SEER = SEER && VT;
+#else
+  constexpr bool DO_SEER = false;
+#endif
   auto tileAt = [&](unsigned t, unsigned& len) -> unsigned {      // the first row of the block's tile t, and how many it has
     len = 16u;
     if constexpr (VT) {
@@ -105,8 +118,29 @@ gridIn8hSm12K(const float* __restrict__ pair, const float* __restrict__ lnScale,
       return gr * (unsigned)n + p0;
     } else return blockIdx.x * 128u + t * 16u;
   };
-  unsigned tileLen, tl7;
-  const unsigned tileRow0 = tileAt((unsigned)warp, tileLen), row0 = tileAt(0u, tl7), row1 = tileAt(7u, tl7) + 16u;
+  unsigned tileLen = 0u, tl7 = 0u;
+  unsigned tileRow0 = 0u, row0 = 0u, row1 = 0u;
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
+  bool seerInWin = false, grpInWin = false;
+  if constexpr (DO_SEER) {
+    const unsigned t64Cnt = ((unsigned)n + 63u) >> 6;
+    const unsigned totGr = rows / (unsigned)n, wgr0 = wlo / (unsigned)n, wgr1 = (wlo + wRows) / (unsigned)n;
+    const unsigned g0 = (blockIdx.x * 2u) / t64Cnt, g1 = (blockIdx.x * 2u + 1u) / t64Cnt;
+    const bool in0 = g0 >= wgr0 && g0 < wgr1 && g0 < totGr;
+    const bool in1 = g1 >= wgr0 && g1 < wgr1 && g1 < totGr;
+    seerInWin = in0 || in1;
+    grpInWin = (warp < 4) ? in0 : in1;
+    const unsigned grpTile = blockIdx.x * 2u + (unsigned)(warp >> 2);
+    const unsigned grpGr = grpTile / t64Cnt, grpT64 = grpTile - grpGr * t64Cnt;
+    const unsigned tileP0 = grpT64 * 64u + (unsigned)(warp & 3) * 16u;
+    tileLen = (grpGr < totGr && tileP0 < (unsigned)n) ? min(16u, (unsigned)n - tileP0) : 0u;
+    tileRow0 = grpGr * (unsigned)n + (tileP0 < (unsigned)n ? tileP0 : 0u);
+  } else {
+    tileRow0 = tileAt((unsigned)warp, tileLen); row0 = tileAt(0u, tl7); row1 = tileAt(7u, tl7) + 16u;
+  }
+#else
+  tileRow0 = tileAt((unsigned)warp, tileLen); row0 = tileAt(0u, tl7); row1 = tileAt(7u, tl7) + 16u;
+#endif
   // the steps as they run: the gate's two 64-column halves first (weights 3 and 4; none with noGate), then q, k and v (0-2)
   const int NG = steps - 3;
   auto wid = [&](int k) { return k < NG ? 3 + k : k - NG; };
@@ -196,7 +230,11 @@ gridIn8hSm12K(const float* __restrict__ pair, const float* __restrict__ lnScale,
   }
   __syncthreads();      // (every warp's fragments read: stage 1 and Ys over Xs from here)
   // a block wholly outside the window: its rows' bias alone (block-uniform, so its barriers are)
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
+  const bool inWin = DO_SEER ? seerInWin : (row0 < wlo + wRows && row1 > wlo);
+#else
   const bool inWin = row0 < wlo + wRows && row1 > wlo;
+#endif
   unsigned char* const ys = gin8hSm + 2 * ST + warp * 2048;
   bool ovf = false;
   // a 16 x 64 tile of weight s's sums through the warp's own Ys rows (piece ^ (row & 7)), then 16 bytes a lane: whole
@@ -211,8 +249,29 @@ gridIn8hSm12K(const float* __restrict__ pair, const float* __restrict__ lnScale,
     __syncwarp();
     if (VT && s == 2) {
       // v: a lane takes two columns down the tile's 16 keys, vtPerm64's order - word w is keys 2w, 2w+1, 2w+8, 2w+9
-      if (tileRow0 < rows && tileRow0 >= wlo && tileRow0 - wlo < wRows) {
-        const unsigned nk = ((unsigned)n + 63u) & ~63u, tr0 = tileRow0 - wlo, gr = tr0 / (unsigned)n, p0 = tr0 - gr * (unsigned)n;
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
+      const bool doVt = DO_SEER ? grpInWin : (tileRow0 < rows && tileRow0 >= wlo && tileRow0 - wlo < wRows);
+#else
+      const bool doVt = (tileRow0 < rows && tileRow0 >= wlo && tileRow0 - wlo < wRows);
+#endif
+      if (doVt) {
+        const unsigned nk = ((unsigned)n + 63u) & ~63u;
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
+        unsigned gr, p0;
+        if constexpr (DO_SEER) {
+          const unsigned t64c = ((unsigned)n + 63u) >> 6;
+          const unsigned gTile = blockIdx.x * 2u + (unsigned)(warp >> 2);
+          const unsigned gGr = gTile / t64c;
+          gr = gGr - (wlo / (unsigned)n);
+          p0 = (gTile - gGr * t64c) * 64u + (unsigned)(warp & 3) * 16u;
+        } else {
+          const unsigned tr0 = tileRow0 - wlo;
+          gr = tr0 / (unsigned)n;
+          p0 = tr0 - gr * (unsigned)n;
+        }
+#else
+        const unsigned tr0 = tileRow0 - wlo, gr = tr0 / (unsigned)n, p0 = tr0 - gr * (unsigned)n;
+#endif
         uint32_t b[16];
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
@@ -231,11 +290,13 @@ gridIn8hSm12K(const float* __restrict__ pair, const float* __restrict__ lnScale,
         uint8_t* cl = vt8 + ((size_t)gr * WQ + col + lane * 2) * nk;
         *reinterpret_cast<uint4*>(cl + p0) = make_uint4(w0[0], w0[1], w0[2], w0[3]);
         *reinterpret_cast<uint4*>(cl + nk + p0) = make_uint4(w1[0], w1[1], w1[2], w1[3]);
-        if (p0 + 16u >= (unsigned)n)                  // (a grid row's last tile zeroes the padding)
-          for (unsigned q = p0 + 16u; q < nk; q += 16u) {
-            *reinterpret_cast<uint4*>(cl + q) = make_uint4(0, 0, 0, 0);
-            *reinterpret_cast<uint4*>(cl + nk + q) = make_uint4(0, 0, 0, 0);
-          }
+        if constexpr (!DO_SEER) {
+          if (p0 + 16u >= (unsigned)n)                  // (a grid row's last tile zeroes the padding; DO_SEER's tail warps zero their own slots)
+            for (unsigned q = p0 + 16u; q < nk; q += 16u) {
+              *reinterpret_cast<uint4*>(cl + q) = make_uint4(0, 0, 0, 0);
+              *reinterpret_cast<uint4*>(cl + nk + q) = make_uint4(0, 0, 0, 0);
+            }
+        }
       }
       __syncwarp();
       return;
@@ -244,28 +305,100 @@ gridIn8hSm12K(const float* __restrict__ pair, const float* __restrict__ lnScale,
     for (int i = 0; i < 4; ++i) {
       const int r = i * 4 + (lane >> 3), c = lane & 7;
       const unsigned row = tileRow0 + (unsigned)r;
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
+      if (DO_SEER ? (!grpInWin || (unsigned)r >= tileLen)
+                  : (row >= rows || row < wlo || row - wlo >= wRows || (VT && (unsigned)r >= tileLen))) continue;
+#else
       if (row >= rows || row < wlo || row - wlo >= wRows || (VT && (unsigned)r >= tileLen)) continue;
-      uint4 h = *reinterpret_cast<const uint4*>(ys + r * 128 + ((c ^ (r & 7)) << 4));
+#endif
+      unsigned char* const cell = ys + r * 128 + ((c ^ (r & 7)) << 4);
+      uint4 h = *reinterpret_cast<const uint4*>(cell);
       if (s < 3) { h.x = mulH2(h.x, iv); h.y = mulH2(h.y, iv); h.z = mulH2(h.z, iv); h.w = mulH2(h.w, iv); }
       // (after the power-of-two scale, which keeps an Inf or a NaN one and makes none at 2^-k <= 1; before the e4m3
       // rounding, whose SATFINITE makes an Inf 448: the seed runs again on f32 sums)
       if (bad(h.x) || bad(h.y) || bad(h.z) || bad(h.w)) { ovf = true; continue; }
       const size_t wr = row - wlo;
       if (s == 1 || s == 2) {
-        *reinterpret_cast<uint2*>(kv8 + (s == 2 ? (size_t)wRows * WQ : (size_t)0) + wr * WQ + col + c * 8) =
-            make_uint2(e2(h.x) | e2(h.y) << 16, e2(h.z) | e2(h.w) << 16);
+        const uint2 p8 = make_uint2(e2(h.x) | e2(h.y) << 16, e2(h.z) | e2(h.w) << 16);
+        *reinterpret_cast<uint2*>(kv8 + (s == 2 ? (size_t)wRows * WQ : (size_t)0) + wr * WQ + col + c * 8) = p8;
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
+        if constexpr (DO_SEER) { if (s == 1) *reinterpret_cast<uint2*>(cell) = p8; }
+#endif
       } else if (s == 0 && q8s != 0.f) {
         auto q2 = [&](uint32_t u) {                   // (flash8hSm12K's own: times the attention's scale in f16, then e4m3)
           const float2 f = __half22float2(*reinterpret_cast<const half2*>(&u));
           const half2 v = __floats2half2_rn(f.x * q8s, f.y * q8s);
           return e2(*reinterpret_cast<const uint32_t*>(&v)) & 0xFFFFu;
         };
-        *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out + wr * NQ) + col + c * 8) = make_uint2(q2(h.x) | q2(h.y) << 16, q2(h.z) | q2(h.w) << 16);
+        const uint2 p8 = make_uint2(q2(h.x) | q2(h.y) << 16, q2(h.z) | q2(h.w) << 16);
+        *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out + wr * NQ) + col + c * 8) = p8;
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
+        if constexpr (DO_SEER) { *reinterpret_cast<uint2*>(cell) = p8; }
+#endif
       } else {
         *reinterpret_cast<uint4*>(out + wr * NQ + (s == 0 ? 0 : 3 * WQ) + col + c * 8) = h;
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
+        if constexpr (DO_SEER) { if (s == 0) *reinterpret_cast<uint4*>(cell) = h; }
+#endif
       }
     }
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
+    if constexpr (DO_SEER) {
+      if (s == 0 || s == 1) {
+        // Exact 0-ULP stride-4 reduction matching seerMeanQKBlackwellK (j = sub, sub+4, ...; then a+b+c+d).
+        __syncthreads();
+        const int grp = warp >> 2, sub = warp & 3;
+        const unsigned t64c = ((unsigned)n + 63u) >> 6;
+        const unsigned gTile = blockIdx.x * 2u + (unsigned)grp;
+        const unsigned gGr = gTile / t64c, gT64 = gTile - gGr * t64c;
+        const int tLen = grpInWin ? min(64, n - (int)(gT64 * 64u)) : 0;
+        float s0 = 0.f, s1 = 0.f;
+        if (grpInWin) {
+          const unsigned char* const baseY = gin8hSm + 2 * ST + (size_t)grp * 8192u;
+          const int col2 = lane * 2, cBlk = col2 >> 3, cSub = col2 & 7;
+          if (s == 0 && q8s == 0.f) {
+#pragma unroll 4
+            for (int j = sub; j < tLen; j += 4) {
+              const int sW = j >> 4, sR = j & 15;
+              const half2 hv = *reinterpret_cast<const half2*>(baseY + (size_t)sW * 2048u + (size_t)sR * 128u + (size_t)((cBlk ^ (sR & 7)) << 4) + (size_t)cSub * 2u);
+              const float2 fv = __half22float2(hv);
+              s0 += fv.x; s1 += fv.y;
+            }
+          } else {
+#pragma unroll 4
+            for (int j = sub; j < tLen; j += 4) {
+              const int sW = j >> 4, sR = j & 15;
+              const uint16_t e16 = *reinterpret_cast<const uint16_t*>(baseY + (size_t)sW * 2048u + (size_t)sR * 128u + (size_t)((cBlk ^ (sR & 7)) << 4) + (size_t)cSub);
+              uint32_t h01;
+              asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h01) : "h"(e16));
+              const float2 fv = __half22float2(*reinterpret_cast<const half2*>(&h01));
+              s0 += fv.x; s1 += fv.y;
+            }
+          }
+        }
+        __syncthreads();
+        float2* const red = reinterpret_cast<float2*>(gin8hSm + 2 * ST + (size_t)grp * 1024u);
+        if (grpInWin) red[sub * 32 + lane] = make_float2(s0, s1);
+        __syncthreads();
+        if (grpInWin && sub == 0) {
+          const float2 a = red[lane], b = red[32 + lane], c = red[64 + lane], d = red[96 + lane];
+          const float invLen = 1.f / fmaxf((float)tLen, 1.f);
+          const float sc = (s == 0 && q8s == 0.f) ? (seerQs * invLen) : invLen;
+          const half2 h01 = __floats2half2_rn((a.x + b.x + c.x + d.x) * sc, (a.y + b.y + c.y + d.y) * sc);
+          half* const dst = (s == 0) ? seerQ : seerK;
+          const size_t outOff = ((size_t)(gGr - (wlo / (unsigned)n)) * (size_t)t64c + (size_t)gT64) * 128u + (size_t)col + (size_t)(lane * 2);
+          *reinterpret_cast<half2*>(dst + outOff) = h01;
+        }
+        __syncthreads();
+      } else {
+        __syncwarp();
+      }
+    } else {
+      __syncwarp();     // (these reads before the next tile's writes)
+    }
+#else
     __syncwarp();     // (these reads before the next tile's writes)
+#endif
   };
   // step k's barrier: its weights landed, and every warp past step k - 1's reads of the stage step k + 1 then takes
   auto advance = [&](int k) {
@@ -425,6 +558,9 @@ gridIn8hSm12K(const float* __restrict__ pair, const float* __restrict__ lnScale,
   (void)pair; (void)lnScale; (void)lnOffset; (void)W8; (void)Wq; (void)inv0; (void)inv1; (void)inv2; (void)out; (void)n; (void)q0;
   (void)rows; (void)tr; (void)Wb; (void)bias; (void)heads; (void)stride; (void)swap; (void)kv8; (void)vt8; (void)wlo; (void)wRows; (void)steps;
   (void)pvOvf; (void)q8s;
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
+  (void)seerQ; (void)seerK; (void)seerQs;
+#endif
 #endif
 }
 
@@ -465,10 +601,43 @@ void launch(bool pairBf16, const float* pair, const float* lnScale, const float*
   const int steps = noGate ? 3 : 5;
   const auto go = [&](auto k) {
     k<<<blocks, 256, SMEM, stream>>>(pair, lnScale, lnOffset, W8, Wq, inv[0], inv[1], inv[2], out, n, (unsigned)q0, (unsigned)rows,
-        tr, Wb, bias, heads, stride, swap, kv8, vt8, (unsigned)wlo, (unsigned)wRows, steps, pvOvf, q8s);
+        tr, Wb, bias, heads, stride, swap, kv8, vt8, (unsigned)wlo, (unsigned)wRows, steps, pvOvf, q8s
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
+        , (half*)nullptr, (half*)nullptr, 0.f
+#endif
+        );
   };
   if (pairBf16) { if (vt8) go(gridIn8hSm12K<P16, true>); else go(gridIn8hSm12K<P16, false>); }
   else { if (vt8) go(gridIn8hSm12K<float, true>); else go(gridIn8hSm12K<float, false>); }
 }
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
+bool readySeer(int cc) {
+  if (cc != 120 && cc != 121) return false;
+  const auto one = [](auto k) {
+    cudaFuncAttributes a{};
+    if (cudaFuncGetAttributes(&a, k) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+    if (a.ptxVersion >= 120 && a.numRegs > 4 &&
+        cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess) return true;
+    (void)cudaGetLastError();
+    return false;
+  };
+  return one(gridIn8hSm12K<P16, true, true>) && one(gridIn8hSm12K<float, true, true>);
+}
+void launchSeer(bool pairBf16, const float* pair, const float* lnScale, const float* lnOffset, const uint8_t* W8, const half* Wq,
+                const float inv[3], half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads,
+                int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t wRows, bool noGate, unsigned* pvOvf,
+                float q8s, half* seerQ, half* seerK, float seerQs, cudaStream_t stream) {
+  if (rows == 0) return;
+  const size_t t64Cnt = ((size_t)n + 63u) / 64u;
+  const unsigned blocks = (unsigned)(((rows / (size_t)n) * t64Cnt + 1u) / 2u);
+  const int steps = noGate ? 3 : 5;
+  const auto go = [&](auto k) {
+    k<<<blocks, 256, SMEM, stream>>>(pair, lnScale, lnOffset, W8, Wq, inv[0], inv[1], inv[2], out, n, (unsigned)q0, (unsigned)rows,
+        tr, Wb, bias, heads, stride, swap, kv8, vt8, (unsigned)wlo, (unsigned)wRows, steps, pvOvf, q8s, seerQ, seerK, seerQs);
+  };
+  if (pairBf16) go(gridIn8hSm12K<P16, true, true>);
+  else go(gridIn8hSm12K<float, true, true>);
+}
+#endif
 }  // namespace gin8h12
 #endif

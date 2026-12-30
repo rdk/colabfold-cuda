@@ -28,13 +28,23 @@ def main():
         flags = [] if args.memory is None else [f"--memory={args.memory}"]
         if args.approx:
             flags.append("--approx")
+        samples = 5
         subprocess.run([root / "cf-af3", "--model=openbind0", f"--weights={args.bundle.resolve()}", "--batch=jobs",
-                        "--recycles=1", "--steps=8", "--samples=5", "--seed=42", "--confidence=summary", "--mem",
+                        "--recycles=1", "--steps=8", f"--samples={samples}", "--seed=42", "--confidence=summary", "--mem",
                         *flags], cwd=work, check=True)
-        files = {p.name for p in cold.iterdir()}
-        assert len(files) == 13 and files == {p.name for p in warm.iterdir()}
-        for name in sorted(files):
-            assert (cold / name).read_bytes() == (warm / name).read_bytes(), name
+        stems = ["out", *(f"out_sample{i}" for i in range(samples))]
+        expected = {stem + suffix for stem in stems for suffix in (".cif", "_summary_confidences.json")}
+        expected.add("out_ranking_scores.csv")
+        for directory in (cold, warm):
+            found = {p.name for p in directory.iterdir()}
+            if found != expected:
+                raise SystemExit(f"{directory.name}: missing {sorted(expected - found)}, unexpected {sorted(found - expected)}")
+        for name in sorted(expected):
+            first = (cold / name).read_bytes()
+            if not first:
+                raise SystemExit(f"empty cold product: {name}")
+            if first != (warm / name).read_bytes():
+                raise SystemExit(f"resident product differs: {name}")
 
 
 if __name__ == "__main__":

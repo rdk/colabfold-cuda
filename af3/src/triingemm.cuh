@@ -625,7 +625,7 @@ inline const half* triInGemmWeights(const std::string& pre, int C, bool direct =
 }
 template <int C, class TA>
 inline bool triInGemm(const float* pair, const float* mask, const float* sc, const float* of, const std::string& pre, TA* a, TA* b,
-                      half* t2, int n, int np, size_t cs, bool tr = false, int products = 0) {
+                      half* t2, int n, int np, size_t cs, bool tr = false, int products = 0, int inputPlanes = 0) {
   // (from 384 channels: at 256 the LN pass it needs costs more than the GEMM saves - protenix2's trunk 713 -> 719 ms,
   // where OpenDDE's goes 1453 -> 1422 and IntelliFold-2's 2309 -> 2261; on FP8 tensor-core cards (sm_89, sm_120),
   // TA = __nv_fp8_e4m3 writes 1-byte e4m3 operands with 16-byte uint4 stores and tr = !outgoing so C = 384/512 take
@@ -646,13 +646,13 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
       static const int lnMode = 2;
       const bool fuseLn = PAIR16 && (lnMode == 1 || (lnMode == 2 && !tr));
       if (fuseLn) {
-        tinw90::run16<C>(nullptr, w, mask, a, b, t2, n, np, tr, reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, live::planes(pre, C));
+        tinw90::run16<C>(nullptr, w, mask, a, b, t2, n, np, tr, reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, inputPlanes ? inputPlanes : live::planes(pre, C));
         return true;
       }
       half* x = scratch<half>("tri.lnplane", cs * C);
       if (tr) { WITH_PAIR_T(lnPlaneK<C, PT, true><<<(unsigned)(cs / 8), 256, 0, STREAM>>>(pair, x, n, np, sc, of)); }
       else    { WITH_PAIR_T(lnPlaneK<C, PT, false><<<(unsigned)(cs / 8), 256, 0, STREAM>>>(pair, x, n, np, sc, of)); }
-      tinw90::run16<C>(x, w, mask, a, b, t2, n, np, tr, nullptr, nullptr, nullptr, live::planes(pre, C));
+      tinw90::run16<C>(x, w, mask, a, b, t2, n, np, tr, nullptr, nullptr, nullptr, inputPlanes ? inputPlanes : live::planes(pre, C));
       return true;
     }
   }

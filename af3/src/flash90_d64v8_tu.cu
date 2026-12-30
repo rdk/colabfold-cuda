@@ -49,7 +49,7 @@ struct Acc {                               // (64 channels and the weights' sum,
     l[1] = asU32(__hmul2(asH2(l[1]), asH2(c1u)));
   }
 #ifndef LF_FL64_PV8_E5
-#define LF_FL64_PV8_E5 0  // E5M2 attention weights (WARP #1103d) for Chai-1 D=64 8a2 (PV8_SLACK 2 -> 12)
+#define LF_FL64_PV8_E5 1  // E5M2 attention weights (WARP #1103d) for Chai-1 D=64 8a2 (PV8_SLACK 2 -> 12)
 #endif
   FL90_DEVI void mma(const uint32_t* a, uint64_t b) {
 #if LF_FL64_PV8_E5

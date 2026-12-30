@@ -133,20 +133,24 @@ __global__ void packTransW1K(const half* __restrict__ W1, int I, unsigned char* 
   const int col = (int)blockIdx.x, k = (int)threadIdx.x;
   const int h = col / I, ci = col - h * I, j = ci >> 4, n = ci & 15;
   const int srcCol = h * I + (j << 4) + perm16(n);
-  const float w = __half2float(W1[(size_t)k * (size_t)(2 * I) + (size_t)srcCol]);
-  __shared__ float m[C];
-  m[k] = fabsf(w);
+  const half wh = W1[(size_t)k * (size_t)(2 * I) + (size_t)srcCol];
+  const float w = __half2float(wh);
+  __shared__ unsigned short m[C];
+  m[k] = (unsigned short)(__half_as_ushort(wh) & 0x7fffu);
   __syncthreads();
   for (int s = C; s > 1;) {
     const int hh = (s + 1) >> 1;
-    if (k < s - hh) m[k] = fmaxf(m[k], m[k + hh]);
+    if (k < s - hh && m[k + hh] > m[k]) m[k] = m[k + hh];
     __syncthreads();
     s = hh;
   }
-  const float mx = m[0], sc = mx > 0.f ? 127.f / mx : 0.f;
+  const unsigned short umx = m[0];
+  const bool bad = umx >= 0x7c00u;
+  const float mx = bad ? 0.f : __half2float(__ushort_as_half(umx));
+  const float sc = mx > 0.f ? 127.f / mx : 0.f;
   unsigned char* ch = q + (size_t)j * CHUNK;
-  ch[((size_t)h * 16 + n) * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
-  if (k == 0) reinterpret_cast<float*>(ch + (size_t)32 * C)[h * 16 + n] = mx * (1.f / 127.f);
+  ch[((size_t)h * 16 + n) * C + k] = bad ? (unsigned char)0 : (unsigned char)(signed char)__float2int_rn(w * sc);
+  if (k == 0) reinterpret_cast<float*>(ch + (size_t)32 * C)[h * 16 + n] = bad ? __int_as_float(0x7fc00000) : mx * (1.f / 127.f);
 }
 
 // 4-warp MT=2 (128 rows/CTA, 32 contiguous rows/warp, 4.00 IMMA/LDSM) fused LN + SwiGLU widening on INT8 tensor cores.
@@ -213,8 +217,9 @@ transUpI8K(const float* __restrict__ xF, const float* __restrict__ lnScale, cons
       }
 #pragma unroll
       for (int o = 8; o; o >>= 1) qd += shflXor16(qd, o);
-      const float inv = rsqrtf(qd * (1.f / (float)C) + 1e-5f);
-      float mx = 0.f;
+      const bool badVar = (__float_as_uint(qd) & 0x7fffffffu) >= 0x7f800000u;
+      const float inv = badVar ? __int_as_float(0x7fc00000) : rsqrtf(fmaf(qd, 1.f / (float)C, 1e-5f));      // (one rounding: a product by itself is a bit off at 320, 384 and 448 channels)
+      uint32_t umx = 0u;
 #pragma unroll
       for (int kc = 0; kc < KC; ++kc) {
         const int ch = kc * 64 + chBase;
@@ -224,12 +229,19 @@ transUpI8K(const float* __restrict__ xF, const float* __restrict__ lnScale, cons
         v[kc][1] = fmaf((v[kc][1] - mean) * inv, sc4.y, of4.y);
         v[kc][2] = fmaf((v[kc][2] - mean) * inv, sc4.z, of4.z);
         v[kc][3] = fmaf((v[kc][3] - mean) * inv, sc4.w, of4.w);
-        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v[kc][0]), fabsf(v[kc][1])), fmaxf(fabsf(v[kc][2]), fabsf(v[kc][3]))));
+        const uint32_t u0 = __float_as_uint(v[kc][0]) & 0x7fffffffu;
+        const uint32_t u1 = __float_as_uint(v[kc][1]) & 0x7fffffffu;
+        const uint32_t u2 = __float_as_uint(v[kc][2]) & 0x7fffffffu;
+        const uint32_t u3 = __float_as_uint(v[kc][3]) & 0x7fffffffu;
+        umx = max(umx, max(max(u0, u1), max(u2, u3)));
       }
 #pragma unroll
-      for (int o = 8; o; o >>= 1) mx = fmaxf(mx, shflXor16(mx, o));
-      const float qs = (mx > 0.f) ? (127.f / mx) : 0.f;
-      if (hl == 0) invR_sm[lr] = mx * (1.f / 127.f);
+      for (int o = 8; o; o >>= 1) umx = max(umx, __shfl_xor_sync(0xffffffffu, umx, o, 16));
+      const bool bad = umx >= 0x7f800000u;
+      const bool tiny = umx <= 0x02fe0000u;
+      const float mx = __uint_as_float(umx);
+      const float qs = (bad || tiny) ? 0.f : (127.f / mx);
+      if (hl == 0) invR_sm[lr] = bad ? __int_as_float(0x7fc00000) : (tiny ? 0.f : mx * (1.f / 127.f));
 #pragma unroll
       for (int kc = 0; kc < KC; ++kc)
         *reinterpret_cast<uint32_t*>(Xs8 + lr * LDW + kc * 64 + chBase) = q4s8Fast(v[kc][0], v[kc][1], v[kc][2], v[kc][3], qs);

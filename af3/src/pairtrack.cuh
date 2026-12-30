@@ -1909,6 +1909,11 @@ inline int trianglePlaneM(int n);
 #ifndef LF_TRI8_STRIDE
 #define LF_TRI8_STRIDE 1
 #endif
+// Extend Eridian's #808 beyond Mol-1's 64/128-plane cases. Keep full scratch
+// for all other producers. 1 shortens the contraction, 2 also the input.
+#ifndef LF_TRI8_LIVE_H90
+#define LF_TRI8_LIVE_H90 2
+#endif
 #ifndef LF_TRI_ROW32
 #define LF_TRI_ROW32 1
 #endif
@@ -1966,7 +1971,9 @@ inline int trianglePlaneM(int n) {
     static const int lp32 = 1;
     static const bool tc8On = true;
     static const bool tc8_528On = tc8On;
-    static const int faster32[] = { 272, 304, 400, 432, 528, 624, 688, 752, 784, 816, 848, 880, 976, 1008 };
+    // (1,200: GENIE, H100 SXM, OpenBind-0 --approx=2 dense, batch 49: plane 1,216 instead of contracting 1,200 inside a 1,280
+    // stride, warm whole fold -0.41%, same bytes. C > 128 already took 1,216 at 1,200, so wide models are unchanged)
+    static const int faster32[] = { 272, 304, 400, 432, 528, 624, 688, 752, 784, 816, 848, 880, 976, 1008, 1200 };
     if (lp32 && fp8TriHopper()) {
       const bool handTc8 = (lp32 == 1) && ((tc8On && np8 >= 160 && np8 <= 384) || (tc8_528On && np8 > 384 && np8 <= 528));
       if (!handTc8) {
@@ -2768,8 +2775,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           constexpr bool inAda = false;
 #endif
           int inputPlanes = 0;
-#if LF_MOL1_TMA_LIVE && defined(LF_AF3_MAIN_TU)
+#if (LF_MOL1_TMA_LIVE || LF_TRI8_LIVE_H90) && defined(LF_AF3_MAIN_TU)
           int products = K;
+#if LF_MOL1_TMA_LIVE
           if constexpr (CC == 320 || CC == 448) {
             if (liveBatch8 && !outG8 && !in8 && !inAda && !inMx12 && !tcWide && t2) {
               products = liveBatch8;
@@ -2778,6 +2786,22 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #endif
             }
           }
+#endif
+#if LF_TRI8_LIVE_H90
+          if constexpr (CC >= 320) {
+            if (products == K && K < C && PAIR16 && t2 && !outG8 && !in8 && !inAda && !inMx12 && !tcWide &&
+                approxAllowed(1) && hopperKernels() && fp8TriHopper() && n >= h90TriMin() && !(np8 & 15)) {
+              products = std::max(8, (live::products(pre, C) + 7) & ~7);
+#if LF_TRI8_LIVE_H90 >= 2
+              // Reuse a fused incoming projection even if it formed extra zero planes.
+#if LF_TOUTW90_TIN8
+              if (outgoing || !toutw90::FUSE_TIN8.done)
+#endif
+                inputPlanes = (products + 31) & ~31;
+#endif
+            }
+          }
+#endif
 #endif
 #if LF_TOUTW90_TIN8
           const int incomingLive = inputPlanes ? inputPlanes : K;
@@ -2832,8 +2856,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #else
           constexpr bool fuseTinW8 = false;
 #endif
-#if LF_MOL1_TMA_LIVE && defined(LF_AF3_MAIN_TU)
-          if constexpr (CC == 320 || CC == 448) {
+#if (LF_MOL1_TMA_LIVE || LF_TRI8_LIVE_H90) && defined(LF_AF3_MAIN_TU)
+          if constexpr (CC == 320 || CC == 448 || (LF_TRI8_LIVE_H90 && (CC == 384 || CC == 512))) {
             if (products < K) {
 #if LF_MOL1_TMA_LIVE >= 3
               triContractTN(np8, cs8, products, alpha, (outgoing && !fuseTinW8) ? a8 : b8, (outgoing && !fuseTinW8) ? b8 : a8, pb, true);
@@ -2957,7 +2981,18 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
               products = std::max(1, live::products(pre, C));
           }
 #endif
-          const size_t elems = triPlaneElements<__nv_bfloat16>(cs, C, products < K ? K : C);
+          bool live90 = false;
+          int inputPlanes = 0;      // 0: triInGemm's own count
+#if LF_TRI16_LIVE_H90 && defined(LF_AF3_MAIN_TU)
+          if constexpr (CC == 320 || CC == 384 || CC == 448) {
+            if (C == CC && K < C && PAIR16 && hopperKernels() && tinw90::enabled16() && n >= h90TriMin() && !(np & 7) && products == K) {
+              products = std::min(K, std::max(8, (live::products(pre, C) + 7) & ~7));
+              live90 = products < K;
+              if (live90 && LF_TRI16_LIVE_H90 >= 2) inputPlanes = std::min(K, (products + 31) & ~31);
+            }
+          }
+#endif
+          const size_t elems = triPlaneElements<__nv_bfloat16>(cs, C, products < K && !live90 ? K : C);
           __nv_bfloat16 *ab, *bb, *pb;
           auto reservePlanes = [&](size_t count) {
             ab = scratch<__nv_bfloat16>("tri.abf", count);
@@ -2966,7 +3001,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           };
           reservePlanes(elems);
           if (products < K && ((uintptr_t)pb & 15)) {
-            products = K;
+            products = K; live90 = false; inputPlanes = 0;
             if (elems < cs * C) reservePlanes(cs * C);
           }
 #if LF_TRICONTRACT_H16_SM12
@@ -3114,7 +3149,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #endif
           if (i8In) {} else
           if (!triInGemm<CC, __nv_bfloat16>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
-                                           pre, ab, bb, t2, n, np, cs, false, products)) {
+                                           pre, ab, bb, t2, n, np, cs, false, live90 ? K : products, inputPlanes)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             // (256 channels on an A100: trii8.cuh's INT8 form - ESMFold2's, 1.37-1.41x of triIn256K from 512 tokens)
             if (CC == 256 && C == 256 && PAIR16 && int8Asked() && smHolds(4, tri8::smem<256>())) {
@@ -3188,9 +3223,18 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           if (!trimul_chroute_q4::tryProduct(pre, outgoing, np, cs, C, products, alpha, ab, bb, pb))
 #endif
             triContractBf16(outgoing, np, cs, products, alpha, ab, bb, pb);
+#if LF_TRI16_LIVE_H90 && defined(LF_AF3_MAIN_TU)
+          if constexpr (CC == 320 || CC == 384 || CC == 448) {
+            if (live90) {
+              if (toutw90::run<CC>(PAIR16, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"),
+                                   t2, into(pair), n, np, K, products)) return;
+              toutw90::zeroPlanes(pb, cs, products, K);
+            }
+          }
+#endif
 #if LF_TRIOUT80_COMPACT && LF_TRIOUT80_I8 && LF_TRIOUT80_F16 && !LF_TRI_BEAN80
           if constexpr (CC == 320 || CC == 448) {
-            if (products < K) {
+            if (products < K && !live90) {
               triout80::runCompact<CC>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                        Wh(pre + ".outputProjection"), t2, into(pair), n, np, K, products);
               return;
@@ -5182,6 +5226,20 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_VSMOOTH_SM100
         const float* sm100VCorrUsed = nullptr;
 #endif
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12 && LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+        BW_SELECTOR.clearFused();
+        const int bwSpRowBasePre = (bwAlign && fl90::GATE_OUT.sparseOk && r0 % bwAlign == 0 &&
+                                    (rows % bwAlign == 0 || r0 + rows == (size_t)ghi)) ? (int)r0 : -1;
+        const bool bwSeerFuse12 = f8 && approxGrid && (ccOf() == 120 || ccOf() == 121) &&
+                                  bwSpRowBasePre >= 0 && BW_SELECTOR.n == n && BW_SELECTOR.quantum == 4 &&
+                                  (size_t)bwSpRowBasePre + rows <= (size_t)n && !(bwSpRowBasePre > 0 && !BW_SELECTOR.biasReady) &&
+                                  bias != nullptr && heads == seer::SELECTOR_HEADS && stride >= n && (stride & 7) == 0 &&
+                                  n >= LF_FL8_SEER_4K_MIN_N && n <= seer::MAX_N16 && (n + 63) / 64 >= 4 &&
+#if LF_GRID_QG_PACK
+                                  !GRID_Q8.qgPack &&
+#endif
+                                  !GRID_Q8.takesLines && MASK_ALL_ONES && !FLASH_QHI && !FLASH_QLO;
+#endif
 #if LF_SEER_SM89 && LF_SEER_SM89_FUSE_GIN && defined(LF_AF3_MAIN_TU)
         seer_sm89::clearFused();
         const bool seerFuse128 = f8 && fp8Attn() && gridFp8Approx(128, n) && (heads & 3) == 0 && !g128I8 && !fusedRowGin && !fusedColGin && !fusedRowGinG8 &&
@@ -5328,6 +5386,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_SEER_SM89 && LF_SEER_SM89_FUSE_GIN && defined(LF_AF3_MAIN_TU)
               seer_sm89::FuseScope seerFuseScope1(seerFuse128, scale);
 #endif
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12 && LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+              BlackwellFuseScope bwFuseScope1(bwSeerFuse12, scale * LOG2E);
+#endif
               gridIn128(pair, pre, qkvg, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias, kv8, gateBias,
                         wideIn(pairs), vt8, r0 * n, r0 * n + prs
 #if LF_VSMOOTH_SM89
@@ -5345,6 +5406,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_SEER_SM89 && LF_SEER_SM89_FUSE_GIN && defined(LF_AF3_MAIN_TU)
               seer_sm89::FuseScope seerFuseScope2(seerFuse128, scale);
 #endif
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12 && LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+              BlackwellFuseScope bwFuseScope2(bwSeerFuse12, scale * LOG2E);
+#endif
               gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias, wideIn(prs), vt8
 #if LF_VSMOOTH_SM89
                         , 0, SIZE_MAX, sm89VCorr
@@ -5358,6 +5422,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_SEER_SM89 && LF_SEER_SM89_FUSE_GIN && defined(LF_AF3_MAIN_TU)
           seer_sm89::FuseScope seerFuseScope3(seerFuse128, scale);
 #endif
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12 && LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+          BlackwellFuseScope bwFuseScope3(bwSeerFuse12, scale * LOG2E);
+#endif
           gridIn128(pair, pre, qkvg, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias, kv8, gateBias,
                     wideIn(pairs), vt8, r0 * n, r0 * n + prs
 #if LF_VSMOOTH_SM89
@@ -5367,6 +5434,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         } else {
 #if LF_SEER_SM89 && LF_SEER_SM89_FUSE_GIN && defined(LF_AF3_MAIN_TU)
           seer_sm89::FuseScope seerFuseScope4(seerFuse128, scale);
+#endif
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12 && LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+          BlackwellFuseScope bwFuseScope4(bwSeerFuse12, scale * LOG2E);
 #endif
           gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias, wideIn(prs), vt8
 #if LF_VSMOOTH_SM89
@@ -5551,6 +5621,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         }
 #endif
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12 && LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+        BW_SELECTOR.clearFused();
+#endif
 #if LF_ROWCOL8
         if (fl90::E8_BUF_ONLY) {
           fl90::E8_BUF_ONLY = false;
@@ -6368,6 +6441,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     const bool trOutChunk = LF_GRID_DIRECT && tr && !RESIDUAL_UNTRANSPOSED && !trOutWhole && !GRID_JOIN.want;
     const bool trOut8Ok = trOutWhole || (trOutChunk && (rows % 16) == 0);
     bool made = false, g256K8 = false, ginPacked = false;
+#if LF_MOL1_SHORT320 && defined(LF_AF3_MAIN_TU)
+    ginw90::Short320 short320{};
+#endif
 #if LF_VSMOOTH_WIDE_PLUS
     const half* woVsp = nullptr;
 #endif
@@ -6480,9 +6556,28 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             }
           }
 #endif
+#if LF_MOL1_SHORT320 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && LF_FLASH90_GATED_SHORT && !LF_FLASH90_GATED_HACC
+          // Only replace the normal full-plane 16-bit ginw90F16K256 -> shortGated32K
+          // route. In particular keep the stock FP32 PV sums and residual projection.
+          constexpr char trunkPrefix[] = "trunk.pairformerBlocks.";
+          if (n >= 193 && n <= 256 && C == 320 && Wd == C && D == 32 && heads == 10 &&
+              first && rows == (size_t)n && prs == pairs && gated16 && !wide8 && !gateBias &&
+              !GRID_JOIN.want && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !FLASH_QLO &&
+              proc().noFp8 && !fp8Asked90() && !fp8Phase90() && !proc().f32 && approxAllowed(2) &&
+              !sparseAllowed() && fl90::trunkHacc16() && hopperKernels() && ccOf() == 90 &&
+              tri90::smCount() >= 114 && fitsSmem(231552) && M.flag("trunk.dialect.pairMixer") &&
+              pre.compare(0, sizeof(trunkPrefix) - 1, trunkPrefix) == 0) {
+            short320.out = scratch<P16>("grid.gathered", prs * Wd);
+            short320.scale = scale;
+            short320.trOut = trOutWhole;
+          }
+#endif
           made = ginw90::run(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), wqUse, C, 4 * Wd, gateBias, qkvgOut, n,
                              first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(bp), first ? bias : nullptr, heads, stride,
                              tr && swapBias, first ? prs : SIZE_MAX, g256K8 ? (scale * LOG2E) : 0.f, vs, kvPack, q8s, vBias16
+#if LF_MOL1_SHORT320 && defined(LF_AF3_MAIN_TU)
+                             , &short320
+#endif
 #if LF_PAIR_ROW90
                              , tr && bridge && bridge->source.x ? &bridge->source : nullptr
 #elif LF_GOUTW_GIN90 && LF_TOUTW90_GIN8 && LF_GINW90_W40K
@@ -6816,8 +6911,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           GRID_JOIN.done16 = true;
           continue;
         }
+#if LF_MOL1_SHORT320 && defined(LF_AF3_MAIN_TU)
+        P16* g16 = short320.out ? static_cast<P16*>(short320.out) : scratch<P16>("grid.gathered", prs * Wd);
+        bool directDone = short320.done;
+#else
         P16* g16 = scratch<P16>("grid.gathered", prs * Wd);
         bool directDone = false;
+#endif
 #if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && defined(LF_AF3_MAIN_TU)
         if (spWide && !m && (R >= (size_t)n || R % sparsegrid80::WIDE_RB == 0) &&
             (r0 % sparsegrid80::WIDE_RB == 0) && (rows % sparsegrid80::WIDE_RB == 0 || r0 + rows == (size_t)ghi) &&
@@ -6956,24 +7056,24 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   }
 #if LF_GRID90_STREAM_WHOLE_MODELS
   const bool g90StreamRelease = g90Whole && streamNorm && !GRID_JOIN.want;
+#else
+  constexpr bool g90StreamRelease = false;
+#endif
   if ((anyStreamWhole || g90StreamRelease) && R >= (size_t)n && !capturingNow()) {
     releaseScratchStream({ "grid.qkvg", "grid.gathered", "grid.out16", "grid.out" });
+#if LF_GRID90_STREAM_WHOLE_MODELS
 #if LF_PAIR_ROW90
     if (g90StreamRelease && !(bridge && bridge->source.x)) releaseScratchStream({ "grid.gathered8" });
 #else
     if (g90StreamRelease) releaseScratchStream({ "grid.gathered8" });
 #endif
-    if (LF_SPARSE_GRID80_WIDE_SM80) releaseScratchStream({ "grid.sp.meta" });
-  }
-#else
-  if (anyStreamWhole && R >= (size_t)n && !capturingNow()) {
-    releaseScratchStream({ "grid.qkvg", "grid.gathered", "grid.out16", "grid.out" });
-    if (LF_SPARSE_GRID80_WIDE_SM80) releaseScratchStream({ "grid.sp.meta" });
+#endif
 #if LF_SPARSE_GRID80_D64 && defined(LF_AF3_MAIN_TU)
-    if (spD64) releaseScratchStream({ "grid.sp.meta" });
+    if (LF_SPARSE_GRID80_WIDE_SM80 || spD64) releaseScratchStream({ "grid.sp.meta" });
+#else
+    if (LF_SPARSE_GRID80_WIDE_SM80) releaseScratchStream({ "grid.sp.meta" });
 #endif
   }
-#endif
   if (mg::splitting(pair)) mg::exchange(tr && !RESIDUAL_UNTRANSPOSED, n, C, PAIR16 ? 2 : 4, n, 1);
 }
 
@@ -7605,6 +7705,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         // Both column consumers require gtFold. With GT_ALU=0 the row must
         // still update the pair here, before the column projection reads it.
         if (GT_ALU && gout90::ROWCOL16_MODEL && lfmath::allowApprox() && approxAllowed(2) &&
+            !(sparseAllowed() && n >= LF_FL16_SEER_MIN_N) &&
             hopperKernels() && !fp8Asked90() && PAIR16 && bf16Tensor() &&
             C == 128 && heads == 4 && D == 32 && n >= 385 &&
             fl90::trunkHacc16() && !bytes16::active() &&

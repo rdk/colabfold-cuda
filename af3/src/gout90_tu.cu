@@ -69,7 +69,8 @@ GOUT90_HOT_LIST(GOUT90_HOT_EXTERN)
 #endif
 
 
-#if !defined(LF_GOUT90_HOT)   // (the dispatch: gout90_tu.cu's only)
+#if !defined(LF_GOUT90_HOT)   // (the dispatch: split across gout90_tu.cu, gout90_bias_tu.cu, gout90_gin_tu.cu, gout90_gin_bias_tu.cu)
+#if !defined(LF_GOUT90_SPLIT_BIAS) && !defined(LF_GOUT90_SPLIT_GIN) && !defined(LF_GOUT90_SPLIT_GIN_BIAS)
 void tu_launchGout(const Params& p, int sms, cudaStream_t stream) {
   static LF_TLS bool a = false;
   lf_tu::setSmemOnce(gout90K, a, (size_t)SMEM, "gout90::gout90K");
@@ -82,7 +83,9 @@ void tu_launchGoutGate(const ParamsG& p, int sms, cudaStream_t stream) {
   lf_tu::setSmemOnce((goutHotK<FG90<3, 5>>()), a, (size_t)L::SMEM, "gout90::goutg90K<3,5>");
   goutHotK<FG90<3, 5>>()<<<(unsigned)std::min(p.tiles, sms), L::NTHR, L::SMEM, stream>>>(p);
 }
+#endif
 
+#if !defined(LF_GOUT90_SPLIT_GIN) && !defined(LF_GOUT90_SPLIT_GIN_BIAS)
 template <class PT>
 static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int kind, const PT& p, int sms, cudaStream_t stream, bool usePdl, bool gatherE8) {
   if (use3) {
@@ -229,6 +232,7 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
   }
 }
 
+#if !defined(LF_GOUT90_SPLIT_BIAS)
 void tu_launchGoutTrans(bool useEdge, bool use3, bool ab3, bool w1h, bool goE8, int kind, const ParamsT* pt, const ParamsTE* pte,
                         int sms, cudaStream_t stream, bool usePdl, bool gatherE8) {
   if (useEdge) launchGoutTransImpl(use3, ab3, w1h, goE8, kind, *pte, sms, stream, usePdl, gatherE8);
@@ -333,8 +337,9 @@ void tu_launchGinColOnly16(const ParamsGG* pg, unsigned grid, cudaStream_t strea
   });
 }
 #endif
+#endif  // !LF_GOUT90_SPLIT_BIAS
 
-#if LF_RF3_FUSE
+#if defined(LF_GOUT90_SPLIT_BIAS) && LF_RF3_FUSE
 void tu_launchGoutTransBias(bool useEdge, bool use3, bool ab3, bool w1h, bool goE8, int kind,
                            const ParamsT* pt, const ParamsTE* pte, int sms, cudaStream_t stream, bool usePdl, bool gatherE8) {
   auto launch = [&](const auto& base) {
@@ -348,7 +353,9 @@ void tu_launchGoutTransBias(bool useEdge, bool use3, bool ab3, bool w1h, bool go
   if (useEdge) launch(*pte); else launch(*pt);
 }
 #endif
+#endif  // !LF_GOUT90_SPLIT_GIN && !LF_GOUT90_SPLIT_GIN_BIAS
 
+#if defined(LF_GOUT90_SPLIT_GIN) || defined(LF_GOUT90_SPLIT_GIN_BIAS)
 // The tag also separates the per-specialization setSmemOnce flags.
 template <bool SEER, class PG, class PGE>
 static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc, bool ggK136,
@@ -628,13 +635,15 @@ static void launchGoutGinImpl(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
   launchGoutGinMode<false>(useEdge, k8, q8, ggSm, ggFold, useDyn, ggHacc, ggK136, goE8, gg3wg, qkvE8, pg, pge, grid, stream, usePdl, gatherE8);
 }
 
+#if defined(LF_GOUT90_SPLIT_GIN)
 void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc, bool ggK136,
                       bool goE8, bool gg3wg, bool qkvE8, const ParamsGG* pg, const ParamsGGE* pge, unsigned grid,
                       cudaStream_t stream, bool usePdl, bool gatherE8) {
   launchGoutGinImpl(useEdge, k8, q8, ggSm, ggFold, useDyn, ggHacc, ggK136, goE8, gg3wg, qkvE8, pg, pge, grid, stream, usePdl, gatherE8);
 }
+#endif
 
-#if LF_RF3_FUSE
+#if defined(LF_GOUT90_SPLIT_GIN_BIAS) && LF_RF3_FUSE
 void tu_launchGoutGinBias(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc, bool ggK136,
                           bool goE8, bool gg3wg, bool qkvE8, const ParamsGG* pg, const ParamsGGE* pge, unsigned grid,
                           cudaStream_t stream, bool usePdl, bool gatherE8, const float* gateBias, const float* outBias) {
@@ -646,6 +655,7 @@ void tu_launchGoutGinBias(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold
   launchGoutGinImpl(useEdge, k8, q8, ggSm, ggFold, useDyn, ggHacc, ggK136, goE8, gg3wg, qkvE8, &p, &pe, grid, stream, usePdl, gatherE8);
 }
 #endif
+#endif  // LF_GOUT90_SPLIT_GIN || LF_GOUT90_SPLIT_GIN_BIAS
 
 #endif
 

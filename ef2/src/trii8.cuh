@@ -241,30 +241,18 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
 template <int C>
 __global__ void packK(const half* __restrict__ wt, unsigned char* __restrict__ q) {
   const int col = blockIdx.x, T = col / NC, nn = col % NC, k = threadIdx.x;
-#if LF_TRI8_WIDE_SM89
   __shared__ uint32_t mx_[C];
-  const half wh = wt[((size_t)T * C + k) * NC + nn];
-  const float w = __half2float(wh);
-  mx_[k] = (uint32_t)__half_as_ushort(wh) & 0x7fffu;
+  const float w = __half2float(wt[((size_t)T * C + k) * NC + nn]);
+  mx_[k] = __float_as_uint(w) & 0x7fffffffu;
   __syncthreads();
   for (int s = C; s > 1;) { const int h = (s + 1) / 2; if (k < s - h) mx_[k] = max(mx_[k], mx_[k + h]); __syncthreads(); s = h; }      // (any C: a halving that keeps the odd one)
-  const bool bad = mx_[0] >= 0x7c00u;
-  const float mx = bad ? 0.f : __half2float(__ushort_as_half((unsigned short)mx_[0]));
-  const float sc = mx > 0.f ? 127.f / mx : 0.f;
+  const bool nonFinite = mx_[0] >= 0x7f800000u;
+  const bool valid = !nonFinite && mx_[0] > 0x0d800000u;
+  const float mx = valid ? __uint_as_float(mx_[0]) : 0.f;
+  const float sc = valid ? 127.f / mx : 0.f;
   unsigned char* t = q + (size_t)T * Sz<C>::TILE;
-  t[(size_t)nn * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
-  if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = bad ? __int_as_float(0x7fc00000) : mx / 127.f;
-#else
-  __shared__ float mx_[C];
-  const float w = __half2float(wt[((size_t)T * C + k) * NC + nn]);
-  mx_[k] = fabsf(w);
-  __syncthreads();
-  for (int s = C; s > 1;) { const int h = (s + 1) / 2; if (k < s - h) mx_[k] = fmaxf(mx_[k], mx_[k + h]); __syncthreads(); s = h; }      // (any C: a halving that keeps the odd one)
-  const float mx = mx_[0], sc = mx > 0.f ? 127.f / mx : 0.f;
-  unsigned char* t = q + (size_t)T * Sz<C>::TILE;
-  t[(size_t)nn * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
-  if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = mx / 127.f;
-#endif
+  t[(size_t)nn * C + k] = valid ? (unsigned char)(signed char)__float2int_rn(w * sc) : 0;
+  if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = nonFinite ? __int_as_float(0x7fc00000) : (valid ? mx / 127.f : 0.f);
 }
 #if LF_TRI8_WIDE_SM89
 template <int C>
@@ -277,15 +265,16 @@ __global__ void packDirectK(const half* __restrict__ Wp, const half* __restrict_
                              : Wgl[(size_t)k * C + (T - 2 * ab) * NC + nn];
   __shared__ uint32_t mx_[C];
   const float w = __half2float(wh);
-  mx_[k] = (uint32_t)__half_as_ushort(wh) & 0x7fffu;
+  mx_[k] = __float_as_uint(w) & 0x7fffffffu;
   __syncthreads();
   for (int s = C; s > 1;) { const int h = (s + 1) / 2; if (k < s - h) mx_[k] = max(mx_[k], mx_[k + h]); __syncthreads(); s = h; }
-  const bool bad = mx_[0] >= 0x7c00u;
-  const float mx = bad ? 0.f : __half2float(__ushort_as_half((unsigned short)mx_[0]));
-  const float sc = mx > 0.f ? 127.f / mx : 0.f;
+  const bool nonFinite = mx_[0] >= 0x7f800000u;
+  const bool valid = !nonFinite && mx_[0] > 0x0d800000u;
+  const float mx = valid ? __uint_as_float(mx_[0]) : 0.f;
+  const float sc = valid ? 127.f / mx : 0.f;
   unsigned char* t = q + (size_t)T * Sz<C>::TILE;
-  t[(size_t)nn * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
-  if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = bad ? __int_as_float(0x7fc00000) : mx / 127.f;
+  t[(size_t)nn * C + k] = valid ? (unsigned char)(signed char)__float2int_rn(w * sc) : 0;
+  if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = nonFinite ? __int_as_float(0x7fc00000) : (valid ? mx / 127.f : 0.f);
 }
 template <int C = 256> inline void packDirect(const half* Wp, const half* Wgate, const half* Wgl, unsigned char* q) {
   packDirectK<C><<<Sz<C>::TILES * NC, C, 0, STREAM>>>(Wp, Wgate, Wgl, q);
@@ -320,15 +309,18 @@ __global__ void packOneK(const half* __restrict__ wt, unsigned char* __restrict_
   int srcT, srcN;
   if (T < 2 * ab1) { const int kind = T / ab1, ch = (T % ab1) * NC + (nn & 1) * CH + nn / 2; srcT = kind * ab + ch / CH; srcN = 2 * (ch % CH) + which; }
   else { srcT = 2 * ab + (T - 2 * ab1); srcN = nn; }
-  __shared__ float mx_[C];
+  __shared__ uint32_t mx_[C];
   const float w = __half2float(wt[((size_t)srcT * C + k) * NC + srcN]);
-  mx_[k] = fabsf(w);
+  mx_[k] = __float_as_uint(w) & 0x7fffffffu;
   __syncthreads();
-  for (int s = C; s > 1;) { const int h = (s + 1) / 2; if (k < s - h) mx_[k] = fmaxf(mx_[k], mx_[k + h]); __syncthreads(); s = h; }      // (any C: a halving that keeps the odd one)
-  const float mx = mx_[0], sc = mx > 0.f ? 127.f / mx : 0.f;
+  for (int s = C; s > 1;) { const int h = (s + 1) / 2; if (k < s - h) mx_[k] = max(mx_[k], mx_[k + h]); __syncthreads(); s = h; }      // (any C: a halving that keeps the odd one)
+  const bool nonFinite = mx_[0] >= 0x7f800000u;
+  const bool valid = !nonFinite && mx_[0] > 0x0d800000u;
+  const float mx = valid ? __uint_as_float(mx_[0]) : 0.f;
+  const float sc = valid ? 127.f / mx : 0.f;
   unsigned char* t = q + (size_t)T * Sz<C>::TILE;
-  t[(size_t)nn * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
-  if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = mx / 127.f;
+  t[(size_t)nn * C + k] = valid ? (unsigned char)(signed char)__float2int_rn(w * sc) : 0;
+  if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = nonFinite ? __int_as_float(0x7fc00000) : (valid ? mx / 127.f : 0.f);
 }
 template <int C = 256> constexpr size_t packedOneBytes() { return (size_t)(3 * C / NC) * Sz<C>::TILE; }
 template <int C = 256> inline void packOne(const half* wt, unsigned char* q, bool planeB) { packOneK<C><<<(3 * C / NC) * NC, C, 0, STREAM>>>(wt, q, planeB ? 1 : 0); }

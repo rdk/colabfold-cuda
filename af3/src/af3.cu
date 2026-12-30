@@ -976,7 +976,8 @@ static int foldMain(int argc, char** argv) {
       (void)fl90::pvOvfDev();      // (token W8 and atom E8: first allocation before graph capture)
 #if LF_TRANS256_HACC
     // The first 256-channel transition may be recorded in a graph.
-    if (hopperKernels() && !fp8Asked90() && lfmath::allowApprox()) (void)fl90::pvOvfDev();
+    tri90::TRANS256_MODEL = m == "protenix2";
+    if (tri90::TRANS256_MODEL && hopperKernels() && !fp8Asked90() && lfmath::allowApprox()) (void)fl90::pvOvfDev();
 #endif
     fl90::PV_HACC_REFUSED = !LF_IF2_HACC && m == "intellifold2" && ccMajor() == 9;
     MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1";
@@ -1906,10 +1907,9 @@ static int foldMain(int argc, char** argv) {
       // Only the R4 default brings its own grid policy. Explicit experiments
       // keep their old length, card and LF_GRID_F32_APPROX_SM12 requirements.
 #if LF_SEER_SM12_AUTO
-      const bool wantSm12 = ccOf() == 120 && seerSm12Model && t.n >= 961;
+      const bool wantSm12 = seer::sm12AutoEligible(ccOf(), t.n, seerSm12Model);
 #else
-      const bool wantSm12 = (ccOf() == 120 || ccOf() == 121) &&
-          (seer8Model || LF_FL8_SP_SEER_SM12 >= 2) && gridFp8Approx(128, t.n);
+      const bool wantSm12 = seer::sm12ExplicitEligible(ccOf(), LF_FL8_SP_SEER_SM12, seer8Model) && gridFp8Approx(128, t.n);
 #endif
       if (wantSm12
 #if LF_TRIATTN128_SM12 && LF_TA128_FUSED

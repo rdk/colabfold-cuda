@@ -103,6 +103,12 @@ __device__ __forceinline__ void markBadH2(uint32_t hu, uint32_t& bad) {
 __device__ __forceinline__ float2 ldF2FromH2(const half* p, int idx) {
   return __half22float2(__ldg(reinterpret_cast<const __half2*>(p) + idx));
 }
+__device__ __forceinline__ uint32_t dnAbsBits(float v) {
+  return __float_as_uint(v) & 0x7fffffffu;
+}
+__device__ __forceinline__ float dnQnan() {
+  return __uint_as_float(0x7fc00000u);
+}
 #endif
 
 // Pack W[K, srcLd] cols [srcColOff .. srcColOff+N-1] -> RHad64 along K -> row-major W8[N, K] + colScale[N].
@@ -115,7 +121,7 @@ __global__ void packRhadI8ColWK(const half* w, int8_t* w8, float* colScale,
   if (col >= N || K <= 0 || K > 768 || (K & 63) != 0) return;
   __shared__ float sbuf[8][768];
   const int ng = K >> 6;
-  float am = 0.f;
+  uint32_t uMax = 0u;
   for (int gr = 0; gr < ng; ++gr) {
     const int k0 = gr * 64 + lane * 2;
     float a = __half2float(__ldg(w + (size_t)k0 * srcLd + srcColOff + col));
@@ -123,16 +129,19 @@ __global__ void packRhadI8ColWK(const half* w, int8_t* w8, float* colScale,
     fwht64Warp(a, b, lane);
     sbuf[warp][k0] = a;
     sbuf[warp][k0 + 1] = b;
-    am = fmaxf(am, fmaxf(fabsf(a), fabsf(b)));
+    uMax = max(uMax, max(dnAbsBits(a), dnAbsBits(b)));
   }
 #pragma unroll
-  for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, o));
-  const float invS = (am > 0.f) ? (127.f / am) : 0.f;
-  if (lane == 0) colScale[col] = (am > 0.f) ? (am / 127.f) : 0.f;
+  for (int o = 16; o > 0; o >>= 1) uMax = max(uMax, __shfl_xor_sync(0xFFFFFFFFu, uMax, o));
+  const bool nonFinite = (uMax >= 0x7f800000u);
+  const bool valid = !nonFinite && (uMax != 0u);
+  const float am = __uint_as_float(uMax);
+  const float invS = valid ? (127.f / am) : 0.f;
+  if (lane == 0) colScale[col] = nonFinite ? dnQnan() : (valid ? (am / 127.f) : 0.f);
   uint16_t* dst = reinterpret_cast<uint16_t*>(w8 + (size_t)col * K);
   for (int gr = 0; gr < ng; ++gr) {
     const int k0 = gr * 64 + lane * 2;
-    dst[k0 >> 1] = pack2I8(sbuf[warp][k0], sbuf[warp][k0 + 1], invS);
+    dst[k0 >> 1] = valid ? pack2I8(sbuf[warp][k0], sbuf[warp][k0 + 1], invS) : 0u;
   }
 #else
   (void)w; (void)w8; (void)colScale; (void)K; (void)N; (void)srcLd; (void)srcColOff;
@@ -153,7 +162,7 @@ __global__ void packUpSwiI8WK(const half* wup, int8_t* w8, float* colScale, int 
   if (K <= 0 || K > 768 || (K & 63) != 0) return;
   __shared__ float sbuf[8][768];
   const int ng = K >> 6;
-  float am = 0.f;
+  uint32_t uMax = 0u;
   for (int gr = 0; gr < ng; ++gr) {
     const int k0 = gr * 64 + lane * 2;
     float a = __half2float(__ldg(wup + (size_t)k0 * totalN + srcCol));
@@ -161,16 +170,19 @@ __global__ void packUpSwiI8WK(const half* wup, int8_t* w8, float* colScale, int 
     fwht64Warp(a, b, lane);
     sbuf[warp][k0] = a;
     sbuf[warp][k0 + 1] = b;
-    am = fmaxf(am, fmaxf(fabsf(a), fabsf(b)));
+    uMax = max(uMax, max(dnAbsBits(a), dnAbsBits(b)));
   }
 #pragma unroll
-  for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, o));
-  const float invS = (am > 0.f) ? (127.f / am) : 0.f;
-  if (lane == 0) colScale[gcol] = (am > 0.f) ? (am / 127.f) : 0.f;
+  for (int o = 16; o > 0; o >>= 1) uMax = max(uMax, __shfl_xor_sync(0xFFFFFFFFu, uMax, o));
+  const bool nonFinite = (uMax >= 0x7f800000u);
+  const bool valid = !nonFinite && (uMax != 0u);
+  const float am = __uint_as_float(uMax);
+  const float invS = valid ? (127.f / am) : 0.f;
+  if (lane == 0) colScale[gcol] = nonFinite ? dnQnan() : (valid ? (am / 127.f) : 0.f);
   uint16_t* dst = reinterpret_cast<uint16_t*>(w8 + (size_t)gcol * K);
   for (int gr = 0; gr < ng; ++gr) {
     const int k0 = gr * 64 + lane * 2;
-    dst[k0 >> 1] = pack2I8(sbuf[warp][k0], sbuf[warp][k0 + 1], invS);
+    dst[k0 >> 1] = valid ? pack2I8(sbuf[warp][k0], sbuf[warp][k0 + 1], invS) : 0u;
   }
 #else
   (void)wup; (void)w8; (void)colScale; (void)K; (void)Hd;
@@ -189,13 +201,16 @@ __global__ void packDownBlk64I8WK(const half* wdn, int8_t* w8, float* blkScale, 
   float a = __half2float(__ldg(wdn + (size_t)k0 * C + col));
   float b = __half2float(__ldg(wdn + (size_t)(k0 + 1) * C + col));
   fwht64Warp(a, b, lane);
-  float am = fmaxf(fabsf(a), fabsf(b));
+  uint32_t uMax = max(dnAbsBits(a), dnAbsBits(b));
 #pragma unroll
-  for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, o));
-  const float invS = (am > 0.f) ? (127.f / am) : 0.f;
-  if (lane == 0) blkScale[(size_t)bk * C + col] = (am > 0.f) ? (am / 127.f) : 0.f;
+  for (int o = 16; o > 0; o >>= 1) uMax = max(uMax, __shfl_xor_sync(0xFFFFFFFFu, uMax, o));
+  const bool nonFinite = (uMax >= 0x7f800000u);
+  const bool valid = !nonFinite && (uMax != 0u);
+  const float am = __uint_as_float(uMax);
+  const float invS = valid ? (127.f / am) : 0.f;
+  if (lane == 0) blkScale[(size_t)bk * C + col] = nonFinite ? dnQnan() : (valid ? (am / 127.f) : 0.f);
   uint16_t* dst = reinterpret_cast<uint16_t*>(w8 + (size_t)col * Hd + bk * 64);
-  dst[lane] = pack2I8(a, b, invS);
+  dst[lane] = valid ? pack2I8(a, b, invS) : 0u;
 #else
   (void)wdn; (void)w8; (void)blkScale; (void)Hd; (void)C;
 #endif
@@ -221,7 +236,7 @@ rhad64QuantRow768K(const half* x, int8_t* x8, float* xScale, int M, uint32_t* ov
   if (row >= M) return;
   const int warp = (int)(threadIdx.x >> 5);
   const int lane = (int)(threadIdx.x & 31);
-  __shared__ float wmax[6];
+  __shared__ uint32_t wmax[6];
   const half* xr = x + (size_t)row * 768;
   const int i0 = warp * 64 + lane * 2;
   const int i1 = i0 + 384;
@@ -231,23 +246,23 @@ rhad64QuantRow768K(const half* x, int8_t* x8, float* xScale, int M, uint32_t* ov
   if (__any_sync(0xFFFFFFFFu, bad != 0u) && lane == 0 && ovf) atomicExch(ovf, 1u);
   fwht64Warp(v0.x, v0.y, lane);
   fwht64Warp(v1.x, v1.y, lane);
-  float am = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v1.x), fabsf(v1.y)));
+  uint32_t uMax = max(max(dnAbsBits(v0.x), dnAbsBits(v0.y)), max(dnAbsBits(v1.x), dnAbsBits(v1.y)));
 #pragma unroll
-  for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, o));
-  if (lane == 0) wmax[warp] = am;
+  for (int o = 16; o > 0; o >>= 1) uMax = max(uMax, __shfl_xor_sync(0xFFFFFFFFu, uMax, o));
+  if (lane == 0) wmax[warp] = uMax;
   __syncthreads();
-  float gmax = wmax[0];
+  uint32_t gmaxBits = wmax[0];
 #pragma unroll
-  for (int i = 1; i < 6; ++i) gmax = fmaxf(gmax, wmax[i]);
-  if (!isfinite(gmax)) {
-    if (threadIdx.x == 0 && ovf) atomicExch(ovf, 1u);
-    gmax = 0.f;
-  }
-  const float invS = (gmax > 0.f) ? (127.f / gmax) : 0.f;
-  if (threadIdx.x == 0) xScale[row] = (gmax > 0.f) ? (gmax / 127.f) : 0.f;
+  for (int i = 1; i < 6; ++i) gmaxBits = max(gmaxBits, wmax[i]);
+  const bool nonFinite = (gmaxBits >= 0x7f800000u);
+  const bool valid = !nonFinite && (gmaxBits != 0u);
+  if (nonFinite && threadIdx.x == 0 && ovf) atomicExch(ovf, 1u);
+  const float gmax = __uint_as_float(gmaxBits);
+  const float invS = valid ? (127.f / gmax) : 0.f;
+  if (threadIdx.x == 0) xScale[row] = nonFinite ? dnQnan() : (valid ? (gmax / 127.f) : 0.f);
   uint16_t* dst = reinterpret_cast<uint16_t*>(x8 + (size_t)row * 768);
-  dst[i0 >> 1] = pack2I8(v0.x, v0.y, invS);
-  dst[i1 >> 1] = pack2I8(v1.x, v1.y, invS);
+  dst[i0 >> 1] = valid ? pack2I8(v0.x, v0.y, invS) : 0u;
+  dst[i1 >> 1] = valid ? pack2I8(v1.x, v1.y, invS) : 0u;
 #else
   (void)x; (void)x8; (void)xScale; (void)M; (void)ovf;
 #endif
@@ -265,8 +280,9 @@ dn8AdaLN768K(float* a, const half* g, const float* gb, const half* sh,
   const int warp = (int)(threadIdx.x >> 5);
   const int lane = (int)(threadIdx.x & 31);
   const int grow = (T1 > 0) ? (row % T1) : row;
-  __shared__ float2 wstat[6];
-  __shared__ float wmax[6];
+  __shared__ float wsum[6];
+  __shared__ float wvar[6];
+  __shared__ uint32_t wmax[6];
   const int c0 = warp * 64 + lane * 2;
   const int c1 = c0 + 384;
   const int p0 = c0 >> 1, p1 = c1 >> 1;
@@ -300,13 +316,9 @@ dn8AdaLN768K(float* a, const half* g, const float* gb, const half* sh,
   }
 
   float s = (x0.x + x0.y) + (x1.x + x1.y);
-  float s2 = (x0.x * x0.x + x0.y * x0.y) + (x1.x * x1.x + x1.y * x1.y);
 #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) {
-    s += __shfl_xor_sync(0xFFFFFFFFu, s, off);
-    s2 += __shfl_xor_sync(0xFFFFFFFFu, s2, off);
-  }
-  if (lane == 0) wstat[warp] = make_float2(s, s2);
+  for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, off);
+  if (lane == 0) wsum[warp] = s;
   const float2 g0 = ldF2FromH2(g + (size_t)grow * ld, p0);
   const float2 g1 = ldF2FromH2(g + (size_t)grow * ld, p1);
   const float2 gb0 = __ldg(reinterpret_cast<const float2*>(gb) + p0);
@@ -315,14 +327,21 @@ dn8AdaLN768K(float* a, const half* g, const float* gb, const half* sh,
   const float2 sh1 = ldF2FromH2(sh + (size_t)grow * ld, p1);
   __syncthreads();
 
-  const float mean = ((wstat[0].x + wstat[1].x) + (wstat[2].x + wstat[3].x) + (wstat[4].x + wstat[5].x)) * (1.f / 768.f);
-  const float var = fmaxf(((wstat[0].y + wstat[1].y) + (wstat[2].y + wstat[3].y) + (wstat[4].y + wstat[5].y)) * (1.f / 768.f) - mean * mean, 0.f);
+  const float mean = ((wsum[0] + wsum[1]) + (wsum[2] + wsum[3]) + (wsum[4] + wsum[5])) * (1.f / 768.f);
+  const float d0x = x0.x - mean, d0y = x0.y - mean, d1x = x1.x - mean, d1y = x1.y - mean;
+  float qd = (d0x * d0x + d0y * d0y) + (d1x * d1x + d1y * d1y);
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) qd += __shfl_xor_sync(0xFFFFFFFFu, qd, off);
+  if (lane == 0) wvar[warp] = qd;
+  __syncthreads();
+  const float var = ((wvar[0] + wvar[1]) + (wvar[2] + wvar[3]) + (wvar[4] + wvar[5])) * (1.f / 768.f);
   const float inv = rsqrtf(var + 1e-5f);
+  const bool badStat = !isfinite(mean) || !isfinite(var);
 
-  float2 y0 = make_float2(__fadd_rn((x0.x - mean) * inv * dnSigmTanh(g0.x + gb0.x), sh0.x),
-                          __fadd_rn((x0.y - mean) * inv * dnSigmTanh(g0.y + gb0.y), sh0.y));
-  float2 y1 = make_float2(__fadd_rn((x1.x - mean) * inv * dnSigmTanh(g1.x + gb1.x), sh1.x),
-                          __fadd_rn((x1.y - mean) * inv * dnSigmTanh(g1.y + gb1.y), sh1.y));
+  float2 y0 = make_float2(__fadd_rn(d0x * inv * dnSigmTanh(g0.x + gb0.x), sh0.x),
+                          __fadd_rn(d0y * inv * dnSigmTanh(g0.y + gb0.y), sh0.y));
+  float2 y1 = make_float2(__fadd_rn(d1x * inv * dnSigmTanh(g1.x + gb1.x), sh1.x),
+                          __fadd_rn(d1y * inv * dnSigmTanh(g1.y + gb1.y), sh1.y));
 
   if constexpr (WRITE_H16) {
     const __half2 h0 = __floats2half2_rn(y0.x, y0.y);
@@ -333,28 +352,30 @@ dn8AdaLN768K(float* a, const half* g, const float* gb, const half* sh,
     y0 = __half22float2(h0);
     y1 = __half22float2(h1);
   }
-  const uint32_t bad = (!isfinite(y0.x) || !isfinite(y0.y) || !isfinite(y1.x) || !isfinite(y1.y)) ? 1u : 0u;
+  const uint32_t bad = (badStat || !isfinite(y0.x) || !isfinite(y0.y) || !isfinite(y1.x) || !isfinite(y1.y)) ? 1u : 0u;
   if (__any_sync(0xFFFFFFFFu, bad != 0u) && lane == 0 && ovf) atomicExch(ovf, 1u);
 
   fwht64Warp(y0.x, y0.y, lane);
   fwht64Warp(y1.x, y1.y, lane);
-  float am = fmaxf(fmaxf(fabsf(y0.x), fabsf(y0.y)), fmaxf(fabsf(y1.x), fabsf(y1.y)));
+  uint32_t uMax = max(max(dnAbsBits(y0.x), dnAbsBits(y0.y)), max(dnAbsBits(y1.x), dnAbsBits(y1.y)));
 #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, off));
-  if (lane == 0) wmax[warp] = am;
+  for (int off = 16; off > 0; off >>= 1) uMax = max(uMax, __shfl_xor_sync(0xFFFFFFFFu, uMax, off));
+  if (lane == 0) wmax[warp] = uMax;
   __syncthreads();
-  float gmax = wmax[0];
+  uint32_t gmaxBits = wmax[0];
 #pragma unroll
-  for (int i = 1; i < 6; ++i) gmax = fmaxf(gmax, wmax[i]);
-  if (!isfinite(gmax)) {
-    if (threadIdx.x == 0 && ovf) atomicExch(ovf, 1u);
-    gmax = 0.f;
-  }
-  const float invS = (gmax > 0.f) ? (127.f / gmax) : 0.f;
-  if (threadIdx.x == 0) xScale[row] = (gmax > 0.f) ? (gmax / 127.f) : 0.f;
+  for (int i = 1; i < 6; ++i) gmaxBits = max(gmaxBits, wmax[i]);
+  // badStat is folded into nonFinite (and reported via *ovf) so bad LN stats fail closed; no subnormal (v/am)*127 branch.
+  // 0x02fe0000u = 127 * 2^-128 overflows 127.f/am; 0x02fe0001u rounds to FLT_MAX.
+  const bool nonFinite = badStat || (gmaxBits >= 0x7f800000u);
+  const bool valid = !nonFinite && (gmaxBits > 0x02fe0000u);
+  if (nonFinite && threadIdx.x == 0 && ovf) atomicExch(ovf, 1u);
+  const float gmax = __uint_as_float(gmaxBits);
+  const float invS = valid ? (127.f / gmax) : 0.f;
+  if (threadIdx.x == 0) xScale[row] = nonFinite ? dnQnan() : (valid ? (gmax / 127.f) : 0.f);
   uint16_t* dst = reinterpret_cast<uint16_t*>(x8 + (size_t)row * 768);
-  dst[p0] = pack2I8(y0.x, y0.y, invS);
-  dst[p1] = pack2I8(y1.x, y1.y, invS);
+  dst[p0] = valid ? pack2I8(y0.x, y0.y, invS) : 0u;
+  dst[p1] = valid ? pack2I8(y1.x, y1.y, invS) : 0u;
 #else
   (void)a; (void)g; (void)gb; (void)sh; (void)xh; (void)x8; (void)xScale;
   (void)ld; (void)o; (void)og; (void)ogb; (void)T1; (void)ovf;
@@ -591,17 +612,17 @@ dn8UpSwiI8K(const int8_t* A, const float* rs, const int8_t* B, const float* cs,
         float a = gv.x * dnSigmTanh(gv.x) * vv.x;
         float b = gv.y * dnSigmTanh(gv.y) * vv.y;
         fwht64Warp(a, b, lane);
-        if (!isfinite(a) || !isfinite(b)) bad = 1u;
-        float am = fmaxf(fabsf(a), fabsf(b));
+        uint32_t uMax = max(dnAbsBits(a), dnAbsBits(b));
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, o));
-        if (!isfinite(am)) {
-          bad = 1u;
-          am = 0.f;
-        }
-        const float invS = (am > 0.f) ? (127.f / am) : 0.f;
-        if (lane == 0) ghScale[(size_t)ch * M + gm] = (am > 0.f) ? (am / 127.f) : 0.f;
-        reinterpret_cast<uint16_t*>(gh8 + (size_t)gm * Hd + ch * 64)[lane] = pack2I8(a, b, invS);
+        for (int o = 16; o > 0; o >>= 1) uMax = max(uMax, __shfl_xor_sync(0xFFFFFFFFu, uMax, o));
+        const bool nonFinite = (uMax >= 0x7f800000u);
+        if (nonFinite) bad = 1u;
+        // 0x02fe0000u = 127 * 2^-128 overflows 127.f/am; 0x02fe0001u rounds to FLT_MAX.
+        const bool valid = !nonFinite && (uMax > 0x02fe0000u);
+        const float am = __uint_as_float(uMax);
+        const float invS = valid ? (127.f / am) : 0.f;
+        if (lane == 0) ghScale[(size_t)ch * M + gm] = nonFinite ? dnQnan() : (valid ? (am / 127.f) : 0.f);
+        reinterpret_cast<uint16_t*>(gh8 + (size_t)gm * Hd + ch * 64)[lane] = valid ? pack2I8(a, b, invS) : 0u;
       }
     }
   }

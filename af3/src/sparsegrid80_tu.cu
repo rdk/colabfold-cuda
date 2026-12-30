@@ -28,6 +28,11 @@
 #define LF_SPARSE_GRID80_TRANSPOSE 0
 #endif
 
+// Opt-in selected-slot ballot for the SM80 fixed-WIDE register-list path.
+#ifndef LF_SPARSE_GRID80_WIDE_BALLOT_TAIL
+#define LF_SPARSE_GRID80_WIDE_BALLOT_TAIL 0
+#endif
+
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 #define SPARSEGRID80_DEV 1
 #else
@@ -3326,6 +3331,14 @@ sparseFlash80K(
   auto loadBlk = [&](int idx) -> int { return sBlk[idx]; };
 #endif
 
+#if LF_SPARSE_GRID80_WIDE_BALLOT_TAIL && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800 && \
+    LF_SPARSE_GRID80_WIDE_S32 == 3 && LF_SPARSE_GRID80_SBLK_REG
+  // The final physical block can occupy any selected slot.
+  const unsigned partialSlots = (n & 7) != 0
+      ? __ballot_sync(0xffffffffu, lane < NK_KEEP_T && myBlk == (n >> 3))
+      : 0u;
+#endif
+
   uint32_t rl = bRow + (uint32_t)rg;
   if ((size_t)rl >= rowsTotal) rl = (uint32_t)(rowsTotal - 1);
 
@@ -3414,6 +3427,22 @@ sparseFlash80K(
     uint32_t kb[2][4];
     sgLdsm4(kb[0], K + kLaneOff);
 
+#if LF_SPARSE_GRID80_WIDE_BALLOT_TAIL && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800 && \
+    LF_SPARSE_GRID80_WIDE_S32 == 3 && LF_SPARSE_GRID80_SBLK_REG
+    const unsigned partialInSlab = (partialSlots >> (slab * 8)) & 255u;
+    if (partialInSlab != 0u) {
+      const int tail = n & 7;
+      const unsigned bad = (tig * 2 >= tail ? 0x0000ffffu : 0u) |
+                           (tig * 2 + 1 >= tail ? 0xffff0000u : 0u);
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        const unsigned bits = (partialInSlab & (1u << nt)) ? bad : 0u;
+        const unsigned minusInf = 0xfc00fc00u & bits;
+        sh[nt][0] = (sh[nt][0] & ~bits) | minusInf;
+        sh[nt][1] = (sh[nt][1] & ~bits) | minusInf;
+      }
+    }
+#else
     if ((n & 7) != 0) {
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) {
@@ -3426,6 +3455,7 @@ sparseFlash80K(
         }
       }
     }
+#endif
 
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {

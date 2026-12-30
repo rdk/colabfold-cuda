@@ -130,15 +130,18 @@ transitionUpI8K(const float* __restrict__ x, const float* __restrict__ lnScale, 
 __global__ void quantiseW1K(const half* __restrict__ w1h, unsigned char* __restrict__ q, int I) {
   // a block an output column (C threads, one a k): the column's max |w| by a shared-memory reduction, then its s8 codes
   const int col = blockIdx.x, k = threadIdx.x, h = col / I, j = (col % I) / NC, n = (col % I) % NC;
-  __shared__ float m[C];
+  __shared__ uint32_t m[C];
   const float w = __half2float(w1h[(size_t)k * 2 * I + col]);
-  m[k] = fabsf(w);
+  m[k] = __float_as_uint(w) & 0x7fffffffu;
   __syncthreads();
-  for (int s = C; s > 1;) { const int h = (s + 1) / 2; if (k < s - h) m[k] = fmaxf(m[k], m[k + h]); __syncthreads(); s = h; }      // (any C: a halving that keeps the odd one)
-  const float mx = m[0], sc = mx > 0.f ? 127.f / mx : 0.f;
+  for (int s = C; s > 1;) { const int hh = (s + 1) / 2; if (k < s - hh) m[k] = max(m[k], m[k + hh]); __syncthreads(); s = hh; }      // (any C: a halving that keeps the odd one)
+  const bool nonFinite = m[0] >= 0x7f800000u;
+  const bool valid = !nonFinite && m[0] > 0x0d800000u;
+  const float mx = valid ? __uint_as_float(m[0]) : 0.f;
+  const float sc = valid ? 127.f / mx : 0.f;
   unsigned char* ch = q + (size_t)j * CHUNK;
-  ch[((size_t)h * NC + n) * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
-  if (k == 0) reinterpret_cast<float*>(ch + (size_t)2 * NC * C)[h * NC + n] = mx / 127.f;
+  ch[((size_t)h * NC + n) * C + k] = valid ? (unsigned char)(signed char)__float2int_rn(w * sc) : 0;
+  if (k == 0) reinterpret_cast<float*>(ch + (size_t)2 * NC * C)[h * NC + n] = nonFinite ? __int_as_float(0x7fc00000) : (valid ? mx / 127.f : 0.f);
 }
 // W1 ([C][2I] f16 on the device: the gate half's columns, then b's) into `q` ((I / NC) * CHUNK bytes), on the device
 inline void quantiseW1(const half* w1h, unsigned char* q, int I) {
@@ -289,15 +292,18 @@ template <int CW, int NC> __global__ void quantiseW1K(const half* __restrict__ w
   static_assert(CW <= 1024, "a block a column, a thread a k");
   // a block an output column (C threads, one a k): the column's max |w| by a shared-memory reduction, then its s8 codes
   const int col = blockIdx.x, k = threadIdx.x, h = col / I, j = (col % I) / NC, n = (col % I) % NC;
-  __shared__ float m[C];
+  __shared__ uint32_t m[C];
   const float w = __half2float(w1h[(size_t)k * 2 * I + col]);
-  m[k] = fabsf(w);
+  m[k] = __float_as_uint(w) & 0x7fffffffu;
   __syncthreads();
-  for (int len = C; len > 1;) { const int up = (len + 1) / 2; if (k < len / 2) m[k] = fmaxf(m[k], m[k + up]); __syncthreads(); len = up; }   // (any width: 384 is not a power of two)
-  const float mx = m[0], sc = mx > 0.f ? 127.f / mx : 0.f;
+  for (int len = C; len > 1;) { const int up = (len + 1) / 2; if (k < len / 2) m[k] = max(m[k], m[k + up]); __syncthreads(); len = up; }   // (any width: 384 is not a power of two)
+  const bool nonFinite = m[0] >= 0x7f800000u;
+  const bool valid = !nonFinite && m[0] > 0x0d800000u;
+  const float mx = valid ? __uint_as_float(m[0]) : 0.f;
+  const float sc = valid ? 127.f / mx : 0.f;
   unsigned char* ch = q + (size_t)j * CHUNK;
-  ch[((size_t)h * NC + n) * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
-  if (k == 0) reinterpret_cast<float*>(ch + (size_t)2 * NC * C)[h * NC + n] = mx / 127.f;
+  ch[((size_t)h * NC + n) * C + k] = valid ? (unsigned char)(signed char)__float2int_rn(w * sc) : 0;
+  if (k == 0) reinterpret_cast<float*>(ch + (size_t)2 * NC * C)[h * NC + n] = nonFinite ? __int_as_float(0x7fc00000) : (valid ? mx / 127.f : 0.f);
 }
 // W1 ([C][2I] f16 on the device: the gate half's columns, then b's) into `q` ((I / NC) * CHUNK bytes), on the device
 template <int CW, int NC> inline void quantiseW1(const half* w1h, unsigned char* q, int I) {
@@ -537,30 +543,18 @@ transitionI8K(const float* x, float* dst, const float* __restrict__ lnScale, con
 // W1 [C][2I] f16 and W2 [I][C] f16 into the kernel's chunks, on the device: once a weight
 __global__ void packW1K(const half* __restrict__ w1h, unsigned char* __restrict__ q, int I) {
   const int col = blockIdx.x, k = threadIdx.x, h = col / I, j = (col % I) / NC, n = (col % I) % NC;
-#if LF_TI8F_SM89
   __shared__ uint32_t mx_[C];
-  const half wh = w1h[(size_t)k * 2 * I + col];
-  const float w = __half2float(wh);
-  mx_[k] = (uint32_t)__half_as_ushort(wh) & 0x7fffu;
+  const float w = __half2float(w1h[(size_t)k * 2 * I + col]);
+  mx_[k] = __float_as_uint(w) & 0x7fffffffu;
   __syncthreads();
   for (int s = C; s > 1;) { const int hh = (s + 1) / 2; if (k < s - hh) mx_[k] = max(mx_[k], mx_[k + hh]); __syncthreads(); s = hh; }      // (any C: a halving that keeps the odd one)
-  const bool bad = mx_[0] >= 0x7c00u;
-  const float mx = bad ? 0.f : __half2float(__ushort_as_half((unsigned short)mx_[0]));
-  const float sc = mx > 0.f ? 127.f / mx : 0.f;
+  const bool nonFinite = mx_[0] >= 0x7f800000u;
+  const bool valid = !nonFinite && mx_[0] > 0x0d800000u;
+  const float mx = valid ? __uint_as_float(mx_[0]) : 0.f;
+  const float sc = valid ? 127.f / mx : 0.f;
   unsigned char* ch = q + (size_t)j * CHUNK;
-  ch[((size_t)h * NC + n) * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
-  if (k == 0) reinterpret_cast<float*>(ch + (size_t)2 * NC * C)[h * NC + n] = bad ? __int_as_float(0x7fc00000) : mx / 127.f;
-#else
-  __shared__ float mx_[C];
-  const float w = __half2float(w1h[(size_t)k * 2 * I + col]);
-  mx_[k] = fabsf(w);
-  __syncthreads();
-  for (int s = C; s > 1;) { const int h = (s + 1) / 2; if (k < s - h) mx_[k] = fmaxf(mx_[k], mx_[k + h]); __syncthreads(); s = h; }      // (any C: a halving that keeps the odd one)
-  const float mx = mx_[0], sc = mx > 0.f ? 127.f / mx : 0.f;
-  unsigned char* ch = q + (size_t)j * CHUNK;
-  ch[((size_t)h * NC + n) * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
-  if (k == 0) reinterpret_cast<float*>(ch + (size_t)2 * NC * C)[h * NC + n] = mx / 127.f;
-#endif
+  ch[((size_t)h * NC + n) * C + k] = valid ? (unsigned char)(signed char)__float2int_rn(w * sc) : 0;
+  if (k == 0) reinterpret_cast<float*>(ch + (size_t)2 * NC * C)[h * NC + n] = nonFinite ? __int_as_float(0x7fc00000) : (valid ? mx / 127.f : 0.f);
 }
 __global__ void packW2K(const half* __restrict__ w2h, unsigned char* __restrict__ q, int I) {
   const int i = blockIdx.x, n = threadIdx.x;                               // hidden row i, output column n
@@ -748,15 +742,18 @@ transitionReluI8K(__nv_bfloat16* x, const float* __restrict__ lnScale, const flo
 // W1 [C][I] f16 (two halves of Ih) and W2 [I][C] f16 into the kernel's chunks, on the device: once a weight
 __global__ void packW1K(const half* __restrict__ w1h, unsigned char* __restrict__ q, int Ih) {
   const int col = blockIdx.x, k = threadIdx.x, h = col / Ih, j = (col % Ih) / NC, n = (col % Ih) % NC;
-  __shared__ float mx_[C];
+  __shared__ uint32_t mx_[C];
   const float w = __half2float(w1h[(size_t)k * 2 * Ih + col]);
-  mx_[k] = fabsf(w);
+  mx_[k] = __float_as_uint(w) & 0x7fffffffu;
   __syncthreads();
-  for (int s = C; s > 1;) { const int hh = (s + 1) / 2; if (k < s - hh) mx_[k] = fmaxf(mx_[k], mx_[k + hh]); __syncthreads(); s = hh; }
-  const float mx = mx_[0], sc = mx > 0.f ? 127.f / mx : 0.f;
+  for (int s = C; s > 1;) { const int hh = (s + 1) / 2; if (k < s - hh) mx_[k] = max(mx_[k], mx_[k + hh]); __syncthreads(); s = hh; }
+  const bool nonFinite = mx_[0] >= 0x7f800000u;
+  const bool valid = !nonFinite && mx_[0] > 0x0d800000u;
+  const float mx = valid ? __uint_as_float(mx_[0]) : 0.f;
+  const float sc = valid ? 127.f / mx : 0.f;
   unsigned char* ch = q + (size_t)j * CHUNK;
-  ch[((size_t)h * NC + n) * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
-  if (k == 0) reinterpret_cast<float*>(ch + (size_t)2 * NC * C)[h * NC + n] = mx / 127.f;
+  ch[((size_t)h * NC + n) * C + k] = valid ? (unsigned char)(signed char)__float2int_rn(w * sc) : 0;
+  if (k == 0) reinterpret_cast<float*>(ch + (size_t)2 * NC * C)[h * NC + n] = nonFinite ? __int_as_float(0x7fc00000) : (valid ? mx / 127.f : 0.f);
 }
 __global__ void packW2K(const half* __restrict__ w2h, unsigned char* __restrict__ q, int Ih) {
   const int i = blockIdx.x, n = threadIdx.x, h = i / Ih, ii = i % Ih;     // hidden row i (half h), output column n

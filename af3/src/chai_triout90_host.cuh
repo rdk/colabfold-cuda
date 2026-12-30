@@ -41,7 +41,8 @@ inline bool sharedWeightsOk(const std::string& Tn1, const std::string& Tn2) {
 #if LF_CHAI_SHARED_TRIOUT
 inline bool triOutDualTrans16(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, float* pair, float* output,
                               int L, int Lp, const std::string& Tn1, const std::string& Tn2, const std::string& TrN) {
-  if (!(LF_TRIOUT_DUAL_TRANS16 && PAIR16 && hopperKernels() && tri90::use(L) && tri90::smCount() >= 114 &&
+  // Isolate to 16-bit (--no-fp8) jobs so 8-bit (--fp8) jobs keep their confidence pass untouched.
+  if (!(LF_TRIOUT_DUAL_TRANS16 && !fp8Asked90() && PAIR16 && hopperKernels() && tri90::use(L) && tri90::smCount() >= 114 &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD)) return false;
   if (!sharedWeightsOk(Tn1, Tn2)) return false;
   if (!capturingNow()) (void)fl90::pvOvfDev();

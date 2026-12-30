@@ -139,7 +139,7 @@ inline W8 weight8(const std::string& name) {
     }
     amax = std::max(amax, std::fabs(h[i]));
   }
-  const float s = amax > 0.f ? 448.f / amax : 1.f;
+  const float s = amax == 0.f ? 1.f : (amax <= 0x1.cp-120f ? 0x1p122f : 448.f / amax);
   std::vector<F8> q(n);
   for (size_t i = 0; i < n; ++i) {
     const float scaled = std::max(-448.f, std::min(448.f, h[i] * s));

@@ -408,5 +408,32 @@ class BondsNonFiniteAndReportTests(unittest.TestCase):
         self.assertRegex(out, r"mainchain 0\.\d{3} \(1\)")
 
 
+class DownloadTests(unittest.TestCase):
+    @staticmethod
+    def answers(*steps):
+        page = mock.MagicMock()
+        page.__enter__.return_value.read.return_value = b"data_X"
+        return mock.patch.object(bonds.urllib.request, "urlopen", side_effect=[page if s is None else s for s in steps])
+
+    def test_dropped_connection_is_tried_again(self):
+        with self.answers(bonds.urllib.error.URLError("reset"), ConnectionResetError(), bonds.http.client.IncompleteRead(b""), None) as u:
+            self.assertEqual(bonds.download("u", pause=0), "data_X")
+        self.assertEqual(u.call_count, 4)
+
+    def test_gives_up_after_the_last_try(self):
+        with self.answers(*[bonds.urllib.error.URLError("reset")] * 4) as u, self.assertRaises(OSError):
+            bonds.download("u", pause=0)
+        self.assertEqual(u.call_count, 4)
+
+    def test_a_missing_page_is_final(self):
+        with self.answers(bonds.urllib.error.HTTPError("u", 404, "no", None, None), None) as u, self.assertRaises(bonds.urllib.error.HTTPError):
+            bonds.download("u", pause=0)
+        self.assertEqual(u.call_count, 1)
+
+    def test_a_busy_server_is_tried_again(self):
+        with self.answers(bonds.urllib.error.HTTPError("u", 503, "busy", None, None), None):
+            self.assertEqual(bonds.download("u", pause=0), "data_X")
+
+
 if __name__ == "__main__":
     unittest.main()

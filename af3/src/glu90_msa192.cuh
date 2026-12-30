@@ -85,7 +85,7 @@ __device__ __forceinline__ void msaHead(const MsaOut8& p, int row0, uint8_t* wor
 #pragma unroll 1
   for (int y = warp; y < 64; y += NT / 32) {
     const int row = row0 + y;
-    float v[6], sum = 0.f, ss = 0.f;
+    float v[6], sum = 0.f, vv = 0.f;
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
       const int c = j * 64 + 2 * lane;
@@ -100,23 +100,25 @@ __device__ __forceinline__ void msaHead(const MsaOut8& p, int row0, uint8_t* wor
       if constexpr (KEEP) *at = u;
       v[j * 2] = u.x; v[j * 2 + 1] = u.y;
     }
+    // Two-pass centered variance with exact /192 and pre-centered v to avoid cancellation (NAEV95).
 #pragma unroll
-    for (int j = 0; j < 6; ++j) { sum += v[j]; ss = fmaf(v[j], v[j], ss); }
+    for (int j = 0; j < 6; ++j) sum += v[j];
 #pragma unroll
-    for (int j = 16; j; j >>= 1) {
-      sum += __shfl_xor_sync(~0u, sum, j);
-      ss += __shfl_xor_sync(~0u, ss, j);
-    }
-    const float m = sum * (1.f / 192);
-    const float r = rsqrtf(fmaxf(ss * (1.f / 192) - m * m, 0.f) + 1e-5f), nmr = -m * r;
+    for (int j = 16; j; j >>= 1) sum += __shfl_xor_sync(~0u, sum, j);
+    const float m = __fdiv_rn(sum, 192.f);
+#pragma unroll
+    for (int j = 0; j < 6; ++j) { v[j] -= m; vv = fmaf(v[j], v[j], vv); }
+#pragma unroll
+    for (int j = 16; j; j >>= 1) vv += __shfl_xor_sync(~0u, vv, j);
+    const float r = rsqrtf(__fdiv_rn(vv, 192.f) + 1e-5f);
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
       const int c = j * 64 + 2 * lane;
       const float2 g = __ldg(reinterpret_cast<const float2*>(p.gamma + c));
       const float2 b = __ldg(reinterpret_cast<const float2*>(p.beta + c));
       const uint16_t q = (uint16_t)pack_e4x2(
-          fmaf(fmaf(v[2*j], r, nmr), g.x, b.x) * F8_XSC,
-          fmaf(fmaf(v[2*j+1], r, nmr), g.y, b.y) * F8_XSC);
+          fmaf(v[2*j] * r, g.x, b.x) * F8_XSC,
+          fmaf(v[2*j+1] * r, g.y, b.y) * F8_XSC);
       if constexpr (KEEP)
         *reinterpret_cast<uint16_t*>(x + c / 128 * 8192 + y * 128 + ((c % 128) ^ ((y & 7) << 4))) = q;
       else if (row < p.rows)

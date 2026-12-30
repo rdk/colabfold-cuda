@@ -19,6 +19,7 @@ Written in af3's model.idx/model.bin format, so the CUDA side loads it beside th
 """
 import argparse
 import copy
+import math
 import os
 from pathlib import Path
 import shutil
@@ -30,28 +31,42 @@ import numpy as np
 
 def read_native(path):
     entries = {}
-    raw = np.fromfile(os.path.join(path, "model.bin"), dtype=np.uint32)
+    raw = np.fromfile(os.path.join(path, "model.bin"), dtype=np.uint8)
     with open(os.path.join(path, "model.idx")) as index:
         for line in index:
             parts = line.split()
             if not parts:
                 continue
+            if len(parts) < 2:
+                raise ValueError(f"malformed model.idx line: {line.strip()!r}")
             kind, name = parts[:2]
             if name in entries:
                 raise ValueError(f"duplicate model.idx entry: {name}")
             if kind == "m":
+                if len(parts) != 3:
+                    raise ValueError(f"{name}: malformed metadata line")
                 try:
-                    entries[name] = float(parts[2])
+                    value = float(parts[2])
                 except ValueError:          # a name, not a number (meta/model)
                     entries[name] = parts[2]
+                else:
+                    if not math.isfinite(value):
+                        raise ValueError(f"{name}: non-finite metadata value {parts[2]!r}")
+                    entries[name] = value
                 continue
             if kind not in ("i", "t"):
                 raise ValueError(f"{name}: unknown tensor kind {kind}")
+            if len(parts) != 4:
+                raise ValueError(f"{name}: malformed tensor line")
             offset, length = int(parts[2]), int(parts[3])
-            if offset < 0 or length < 0 or offset + length > raw.size:
-                raise ValueError(f"{name}: slice [{offset}, {offset + length}) exceeds model.bin length {raw.size}")
-            dtype = np.int32 if kind == "i" else np.float32
-            entries[name] = raw[offset:offset + length].view(dtype)
+            if offset < 0 or length < 0 or (offset + length) * 4 > raw.size:
+                raise ValueError(
+                    f"{name}: slice [{offset}, {offset + length}) exceeds model.bin length {raw.size // 4}"
+                )
+            dtype = "<i4" if kind == "i" else "<f4"
+            entries[name] = raw[offset * 4:(offset + length) * 4].view(dtype).copy()
+    if raw.size % 4 != 0:
+        raise ValueError(f"model.bin size {raw.size} is not a multiple of 4 bytes")
     return entries
 
 
@@ -63,7 +78,10 @@ def write_native(path, arrays):
         lines, offset = [], 0
         with (stage / "model.bin").open("wb") as handle:
             for name, value in arrays.items():
-                flat = np.ascontiguousarray(np.asarray(value, np.float32)).ravel()
+                with np.errstate(over="ignore"):
+                    flat = np.asarray(value, dtype="<f4", order="C").ravel()
+                if not np.isfinite(flat).all():
+                    raise ValueError(f"{name}: non-finite values cannot be written to model.bin")
                 lines.append(f"t {name} {offset} {flat.size}")
                 handle.write(flat.tobytes())
                 offset += flat.size

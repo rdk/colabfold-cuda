@@ -123,8 +123,44 @@ inline bool run(const float* pair, const std::string& pre, const std::string& wq
   const Made* m = weights(pre + "|" + wq, Wq, lnScale, lnOffset);
   if (!m) return false;
   fl90::PV_HACC_USED = true;
-  launch(PAIR16, pair, lnScale, lnOffset, m->w8, Wq, m->inv, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo,
-         wHi - wlo, noGate, ovf, GRID_Q8.qs, STREAM);
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12 && LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+  bool seerDone = false;
+  if (vt8 && (cc == 120 || cc == 121) && BW_SELECTOR.wantFuse && BW_SELECTOR.n == n && BW_SELECTOR.quantum == 4 &&
+      (rows % (size_t)n) == 0 && (wlo % (size_t)n) == 0 && wHi > wlo && ((wHi - wlo) % (size_t)n) == 0 &&
+      n >= LF_FL8_SEER_4K_MIN_N && n <= seer::MAX_N16 && (n + 63) / 64 >= 4) {
+    static LF_TLS int seerState = -1, seerDev = -1;
+    int dev = 0;
+    const bool gotDev = (cudaGetDevice(&dev) == cudaSuccess);
+    if (!gotDev) (void)cudaGetLastError();
+    if (gotDev && (seerState < 0 || seerDev != dev)) {
+      if (!capturingNow()) {
+        seerState = readySeer(cc) ? 1 : 0;
+        seerDev = dev;
+      }
+    }
+    if (gotDev && seerDev == dev && seerState == 1) {
+      if (!BW_SELECTOR.tried && !capturingNow()) {
+        BW_SELECTOR.tried = true;
+        BW_SELECTOR.used = fl90::prepareSeer16(n);
+      }
+      auto& sm = seer::metaDev16();
+      if (BW_SELECTOR.used && sm.qMean && sm.kMean) {
+        launchSeer(PAIR16, pair, lnScale, lnOffset, m->w8, Wq, m->inv, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo,
+                   wHi - wlo, noGate, ovf, GRID_Q8.qs, sm.qMean, sm.kMean, BW_SELECTOR.fuseQs, STREAM);
+        BW_SELECTOR.fusedQkvg = out;
+        BW_SELECTOR.fusedK8 = kv8;
+        BW_SELECTOR.fusedN = n;
+        BW_SELECTOR.fusedRows = (int)((wHi - wlo) / (size_t)n);
+        BW_SELECTOR.fusedQ8 = (GRID_Q8.qs != 0.f);
+        BW_SELECTOR.fusedQs = BW_SELECTOR.fuseQs;
+        seerDone = true;
+      }
+    }
+  }
+  if (!seerDone)
+#endif
+    launch(PAIR16, pair, lnScale, lnOffset, m->w8, Wq, m->inv, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo,
+           wHi - wlo, noGate, ovf, GRID_Q8.qs, STREAM);
   if (GRID_Q8.qs != 0.f) GRID_Q8.done = true;
 #if defined(LF_GATE_OUT_SM12) && LF_GATE_OUT_SM12
   if (noGate) go12::GATE_OUT12.in = true;

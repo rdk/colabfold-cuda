@@ -366,6 +366,48 @@ flashGrid80_64x2K(const half* __restrict__ qkvg, const half* __restrict__ bias,
 #endif
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__global__ void __launch_bounds__(32) fl80v2Sm80PlusProbeK() {}
+#else
+__global__ void fl80v2Sm80PlusProbeK() {}
+#endif
+template <class OT>
+inline bool ready32(int bytes) {
+  static LF_TLS int state = 0;  // 0 unprobed, 1 ready, -1 unavailable
+  if (state != 0) return state > 0;
+  if (capturingNow() || !fitsSmem(bytes)) return false;
+  cudaFuncAttributes pa{}, ka{};
+  if (cudaFuncGetAttributes(&pa, (const void*)fl80v2Sm80PlusProbeK) != cudaSuccess ||
+      cudaFuncGetAttributes(&ka, (const void*)flashGrid80_64x2K<OT>) != cudaSuccess) {
+    (void)cudaGetLastError();
+    state = -1;
+    return false;
+  }
+  if (pa.maxThreadsPerBlock != 32 ||
+      pa.ptxVersion < 80 || pa.binaryVersion < 80 ||
+      ka.ptxVersion < 80 || ka.binaryVersion < 80) {
+    state = -1;
+    return false;
+  }
+  // Raised, never lowered, under a per-instantiation lock (matching smemAttrNamed).
+  static std::mutex mu;
+  std::lock_guard<std::mutex> hold(mu);
+  if (cudaFuncGetAttributes(&ka, (const void*)flashGrid80_64x2K<OT>) != cudaSuccess) {
+    (void)cudaGetLastError();
+    state = -1;
+    return false;
+  }
+  if (ka.maxDynamicSharedSizeBytes < bytes) {
+    if (cudaFuncSetAttribute(flashGrid80_64x2K<OT>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
+      (void)cudaGetLastError();
+      state = -1;
+      return false;
+    }
+  }
+  state = 1;
+  return true;
+}
+
 template <class OT>
 inline bool run32(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows,
                   float scale, const float* qBias, size_t rowStride = 0, size_t posStride = 0,
@@ -379,14 +421,7 @@ inline bool run32(const half* qkvg, const half* bias, int stride, OT* out, int n
   if ((rowStride % 8) != 0 || (posStride % 8) != 0 || (outRowStride % 8) != 0 || (outPosStride % 8) != 0) return false;
   if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) != 0) return false;
   constexpr int BYTES = 24576;
-  if (!fitsSmem(BYTES)) return false;
-  static LF_TLS bool attr = false;
-  if (!attr) {
-    if (capturingNow()) return false;
-    if constexpr (std::is_same_v<OT, half>) smemAttr((flashGrid80_64x2K<half>), BYTES);
-    else smemAttr((flashGrid80_64x2K<__nv_bfloat16>), BYTES);
-    attr = true;
-  }
+  if (!ready32<OT>(BYTES)) return false;
   const int sw = FA2_SW_SMALL;
   const size_t per = (size_t)(65535 / heads) * 2;
   for (size_t at = 0; at < rows; at += per) {

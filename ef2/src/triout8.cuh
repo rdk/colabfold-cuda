@@ -199,9 +199,8 @@ triOut8K256(const __nv_fp8_e4m3* __restrict__ prod8, const float* __restrict__ c
 #endif
 }
 
-inline bool ready(int Lp) {
-  if ((Lp & 15) != 0) return false;
 #if LF_EF2_PROD8_SM89 || (defined(LF_EF2_TRIPROD8H_PROD8_SM89) && LF_EF2_TRIPROD8H_PROD8_SM89)
+inline bool ready89() {
   static LF_TLS int stOk = -1;
   static LF_TLS int stDev = -1;
   int dev = -1;
@@ -212,22 +211,25 @@ inline bool ready(int Lp) {
     int maxOptin = 0;
     cudaError_t err = cudaFuncGetAttributes(&a, triOut8K256);
     if (err == cudaSuccess) err = cudaDeviceGetAttribute(&maxOptin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-    if (err == cudaSuccess && a.ptxVersion >= 80 && a.binaryVersion >= 80 && a.numRegs > 4 &&
-        a.maxThreadsPerBlock >= NTH && a.localSizeBytes == 0 && (size_t)a.sharedSizeBytes + SMEM <= (size_t)maxOptin) {
+    const bool fits = err == cudaSuccess && a.ptxVersion >= 80 && a.binaryVersion >= 80 && a.numRegs > 4 &&
+                      a.maxThreadsPerBlock >= NTH && a.localSizeBytes == 0 &&
+                      (size_t)a.sharedSizeBytes + SMEM <= (size_t)maxOptin;
+    if (fits)
       err = cudaFuncSetAttribute(triOut8K256, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM);
-    } else if (err == cudaSuccess) {
-      err = cudaErrorNotSupported;
-    }
-    if (err == cudaSuccess) {
-      stOk = 1;
-    } else {
-      if (err != cudaErrorNotSupported) (void)cudaGetLastError();
-      stOk = 0;
-    }
+    if (err != cudaSuccess) (void)cudaGetLastError();
+    stOk = fits && err == cudaSuccess;
     stDev = dev;
   }
   return stOk == 1;
-#else
+}
+#endif
+
+inline bool ready(int Lp) {
+  if ((Lp & 15) != 0) return false;
+#if LF_EF2_PROD8_SM89 || (defined(LF_EF2_TRIPROD8H_PROD8_SM89) && LF_EF2_TRIPROD8H_PROD8_SM89)
+  // Both probes may be built together. Only Ada needs the additional restrictions.
+  if (ccOf() == 89) return ready89();
+#endif
   static LF_TLS const int ptx = [] {
     cudaFuncAttributes a{};
     CK(cudaFuncGetAttributes(&a, triOut8K256));
@@ -235,7 +237,6 @@ inline bool ready(int Lp) {
     return a.ptxVersion;
   }();
   return ptx >= 80;
-#endif
 }
 
 inline void run(const uint8_t* prod8, const float* sc, const float* of, const half* Wout,

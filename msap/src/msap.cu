@@ -847,7 +847,11 @@ int main(int argc, char** argv) {
   bool conservation = false, jacobianAll = false, jacobianFull = false; std::string jacobian; int batchArg = 0;
   for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { fputs(USAGE, stdout); return 0; }
   for (int i = 1; i < argc; ++i) {
-    if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
+    // (a blank value is not the flag left out: each of these three would run on with its default without a word)
+    if (!strncmp(argv[i], "--weights=", 10) && !argv[i][10]) { fprintf(stderr, "Error: --weights= names no directory\n"); return 1; }
+    else if (!strncmp(argv[i], "--chain-breaks=", 15) && !argv[i][15]) { fprintf(stderr, "Error: --chain-breaks= names no residue\n"); return 1; }
+    else if (!strncmp(argv[i], "--jacobian=", 11) && !argv[i][11]) { fprintf(stderr, "Error: --jacobian= names no amino acid (--jacobian alone is all 20)\n"); return 1; }
+    else if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--oracle=", 9)) oracle = argv[i] + 9;
     else if (!strncmp(argv[i], "--a3m=", 6)) a3m = argv[i] + 6;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
@@ -873,6 +877,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "--conservation and --jacobian run the default path's whole pass once (not --f32, --contacts-only, --check)\n");
     return 1;
   }
+  if (jacobianFull && jacobian.empty()) { fprintf(stderr, "--jacobian-full adds jacobian.npy to a --jacobian run: give --jacobian too\n"); return 1; }
   uint32_t jacSeen = 0;
   for (char c : jacobian) {
     const int tok = msapToken(c);

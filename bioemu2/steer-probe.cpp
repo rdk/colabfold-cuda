@@ -41,8 +41,19 @@ static std::string readAll(const std::string& path) {
 static lf::Json load(const std::string& path) {
   std::string t = readAll(path), out;
   out.reserve(t.size());
+  bool inString = false;
   for (size_t i = 0; i < t.size();) {
-    if (!t.compare(i, 3, "NaN")) { out += "null"; i += 3; }
+    if (inString) {
+      const char c = t[i++];
+      out += c;
+      if (c == '\\' && i < t.size()) out += t[i++];
+      else if (c == '"') inString = false;
+      continue;
+    }
+    if (t[i] == '"') {
+      inString = true;
+      out += t[i++];
+    } else if (!t.compare(i, 3, "NaN")) { out += "null"; i += 3; }
     else if (!t.compare(i, 9, "-Infinity")) { out += "null"; i += 9; }
     else if (!t.compare(i, 8, "Infinity")) { out += "null"; i += 8; }
     else out += t[i++];
@@ -52,6 +63,7 @@ static lf::Json load(const std::string& path) {
 static double num(const lf::Json& v) {
   if (v.kind == lf::Json::Bool) return v.b ? 1 : 0;
   if (v.kind == lf::Json::Null) return std::numeric_limits<double>::quiet_NaN();
+  if (v.kind != lf::Json::Number) throw std::runtime_error("expected numeric JSON value");
   return v.n;
 }
 static std::vector<double> flat(const lf::Json& v) {
@@ -62,7 +74,23 @@ static std::vector<double> flat(const lf::Json& v) {
   walk(v);
   return out;
 }
-static std::vector<int> ints(const std::vector<double>& v) { return std::vector<int>(v.begin(), v.end()); }
+static int toIntChecked(double x, const char* what) {
+  if (!std::isfinite(x) || x < (double)INT_MIN || x > (double)INT_MAX || std::trunc(x) != x)
+    throw std::runtime_error(std::string(what) + " must contain finite integer values");
+  return (int)x;
+}
+static long long toLLChecked(double x, const char* what) {
+  constexpr double kMaxExact = 9007199254740992.0;  // 2^53 exact double integer range
+  if (!std::isfinite(x) || x < -kMaxExact || x > kMaxExact || std::trunc(x) != x)
+    throw std::runtime_error(std::string(what) + " must contain finite integer values");
+  return (long long)x;
+}
+static std::vector<int> ints(const std::vector<double>& v, const char* what = "integer array") {
+  std::vector<int> out;
+  out.reserve(v.size());
+  for (double x : v) out.push_back(toIntChecked(x, what));
+  return out;
+}
 
 static const lf::Json& reqKey(const lf::Json& obj, const char* k) {
   if (!obj.isObject()) throw std::runtime_error(std::string("expected JSON object for key ") + k);
@@ -102,15 +130,17 @@ static Tables hostFromDump(const lf::Json& host) {
   auto rowsOf = [&](const char* k) {
     const lf::Json& arr = reqArr(host, k);
     std::vector<std::vector<int>> out;
-    for (auto& r : arr.a) out.push_back(ints(flat(r)));
+    for (auto& r : arr.a) out.push_back(ints(flat(r), k));
     return out;
   };
   Tables t;
-  t.pad = ints(F("atom_pad_mask"));
+  t.pad = ints(F("atom_pad_mask"), "atom_pad_mask");
   t.nPad = (int)t.pad.size();
-  t.chain = ints(F("atom_chain_id"));
+  t.chain = ints(F("atom_chain_id"), "atom_chain_id");
   t.radius = F("atom_vdw_radius");
-  t.chainSizes = ints(F("chain_sizes"));
+  t.chainSizes = ints(F("chain_sizes"), "chain_sizes");
+  if ((int)t.chain.size() != t.nPad) throw std::runtime_error("atom_chain_id length must equal atom_pad_mask length");
+  if ((int)t.radius.size() != t.nPad) throw std::runtime_error("atom_vdw_radius length must equal atom_pad_mask length");
   auto sp = rowsOf("symmetric_chain_pairs");
   if (sp.size() == 2) {
     if (sp[0].size() != sp[1].size()) throw std::runtime_error("symmetric_chain_pairs rows must have equal length");
@@ -118,10 +148,12 @@ static Tables hostFromDump(const lf::Json& host) {
   } else if (!sp.empty()) {
     throw std::runtime_error("symmetric_chain_pairs must have 0 or 2 rows");
   }
-  t.interMask = ints(F("interchain_steric_atom_mask"));
-  t.polyMask = ints(F("polymer_steric_atom_mask"));
-  for (double k : F("interchain_bonded_pair_key")) t.interKeys.insert((long long)k);
-  for (double k : F("polymer_bonded_pair_key")) t.polyKeys.insert((long long)k);
+  t.interMask = ints(F("interchain_steric_atom_mask"), "interchain_steric_atom_mask");
+  t.polyMask = ints(F("polymer_steric_atom_mask"), "polymer_steric_atom_mask");
+  if ((int)t.interMask.size() != t.nPad) throw std::runtime_error("interchain_steric_atom_mask length must equal atom_pad_mask length");
+  if ((int)t.polyMask.size() != t.nPad) throw std::runtime_error("polymer_steric_atom_mask length must equal atom_pad_mask length");
+  for (double k : F("interchain_bonded_pair_key")) t.interKeys.insert(toLLChecked(k, "interchain_bonded_pair_key"));
+  for (double k : F("polymer_bonded_pair_key")) t.polyKeys.insert(toLLChecked(k, "polymer_bonded_pair_key"));
   auto cl = rowsOf("polymer_local_clash_index");
   if (cl.size() != 2 || cl[0].size() != cl[1].size()) throw std::runtime_error("polymer_local_clash_index must have 2 equal rows");
   t.clashI = cl[0]; t.clashJ = cl[1];
@@ -139,7 +171,8 @@ static Tables hostFromDump(const lf::Json& host) {
   } else if (!rb.empty()) {
     throw std::runtime_error("rdkit_bounds_index must have 0 or 2 rows");
   }
-  t.rbBond = ints(F("rdkit_bounds_bond_mask")); t.rbAngle = ints(F("rdkit_bounds_angle_mask"));
+  t.rbBond = ints(F("rdkit_bounds_bond_mask"), "rdkit_bounds_bond_mask");
+  t.rbAngle = ints(F("rdkit_bounds_angle_mask"), "rdkit_bounds_angle_mask");
   t.rbUpper = F("rdkit_upper_bounds"); t.rbLower = F("rdkit_lower_bounds");
   auto quads = [&](const char* k) {
     std::vector<std::array<int, 4>> out;
@@ -154,19 +187,93 @@ static Tables hostFromDump(const lf::Json& host) {
     }
     return out;
   };
-  t.chiral = quads("chiral_atom_index"); t.chiralOri = ints(F("chiral_atom_orientations"));
-  t.stereo = quads("stereo_bond_index"); t.stereoOri = ints(F("stereo_bond_orientations"));
+  t.chiral = quads("chiral_atom_index"); t.chiralOri = ints(F("chiral_atom_orientations"), "chiral_atom_orientations");
+  t.stereo = quads("stereo_bond_index"); t.stereoOri = ints(F("stereo_bond_orientations"), "stereo_bond_orientations");
   t.planarImp = quads("planar_improper_index");
   t.bondLower[8] = F("bond_lower.8"); t.bondUpper[8] = F("bond_upper.8");
   t.angleLower[9] = F("angle_lower.9"); t.angleUpper[9] = F("angle_upper.9");
+  if (t.bondLower[8].size() < t.bondI.size() || t.bondUpper[8].size() < t.bondI.size())
+    throw std::runtime_error("bond_lower.8 and bond_upper.8 must be at least as long as bond_index");
+  if (t.angleLower[9].size() < t.angleI.size() || t.angleUpper[9].size() < t.angleI.size())
+    throw std::runtime_error("angle_lower.9 and angle_upper.9 must be at least as long as angle_index");
+  if (t.rbBond.size() < t.rbI.size() || t.rbAngle.size() < t.rbI.size() ||
+      t.rbUpper.size() < t.rbI.size() || t.rbLower.size() < t.rbI.size())
+    throw std::runtime_error("rdkit_bounds_* arrays must be at least as long as rdkit_bounds_index");
+  if (t.chiralOri.size() < t.chiral.size())
+    throw std::runtime_error("chiral_atom_orientations must be at least as long as chiral_atom_index");
+  if (t.stereoOri.size() < t.stereo.size())
+    throw std::runtime_error("stereo_bond_orientations must be at least as long as stereo_bond_index");
+  auto checkAtomIdx = [&](const std::vector<int>& v, const char* what) {
+    for (int idx : v) {
+      if (idx < 0 || idx >= t.nPad)
+        throw std::runtime_error(std::string(what) + " atom index out of range [0, nPad)");
+    }
+  };
+  auto checkQuadIdx = [&](const std::vector<std::array<int, 4>>& q, const char* what) {
+    for (const auto& quad : q) {
+      for (int idx : quad) {
+        if (idx < 0 || idx >= t.nPad)
+          throw std::runtime_error(std::string(what) + " atom index out of range [0, nPad)");
+      }
+    }
+  };
+  checkAtomIdx(t.clashI, "polymer_local_clash_index");
+  checkAtomIdx(t.clashJ, "polymer_local_clash_index");
+  checkAtomIdx(t.bondI, "bond_index");
+  checkAtomIdx(t.bondJ, "bond_index");
+  checkAtomIdx(t.angleI, "angle_index");
+  checkAtomIdx(t.angleJ, "angle_index");
+  checkAtomIdx(t.angleC, "angle_index");
+  checkAtomIdx(t.rbI, "rdkit_bounds_index");
+  checkAtomIdx(t.rbJ, "rdkit_bounds_index");
+  checkQuadIdx(t.chiral, "chiral_atom_index");
+  checkQuadIdx(t.stereo, "stereo_bond_index");
+  checkQuadIdx(t.planarImp, "planar_improper_index");
   exclusions(t);
   return t;
 }
 
-static void printArray(const std::vector<double>& v) {
+static std::string formatJsonNumber(double v) {
+  if (!std::isfinite(v)) return "null";
   char buf[40];
+  snprintf(buf, sizeof buf, "%.17g", v);
+  return buf;
+}
+static void printJsonNumber(double v) {
+  std::cout << formatJsonNumber(v);
+}
+static std::string escapeJsonString(const std::string& s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          char buf[8];
+          snprintf(buf, sizeof buf, "\\u%04x", (unsigned)c);
+          out += buf;
+        } else {
+          out += (char)c;
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+static void printArray(const std::vector<double>& v) {
   std::cout << "[";
-  for (size_t i = 0; i < v.size(); ++i) { snprintf(buf, sizeof buf, "%.17g", v[i]); std::cout << (i ? "," : "") << buf; }
+  for (size_t i = 0; i < v.size(); ++i) {
+    if (i) std::cout << ",";
+    printJsonNumber(v[i]);
+  }
   std::cout << "]";
 }
 
@@ -220,11 +327,11 @@ int main(int argc0, char** argv0) {
             std::vector<double> grad(frames[f].size(), 0.0), w(specs.size(), 0.0);
             w[i] = 1;
             double v = energies(frames[f].data(), t, p, specs, grad.data(), &w)[i];
-            char buf[40]; snprintf(buf, sizeof buf, "%.17g", v);
-            std::cout << (f ? "," : "") << buf;
+            std::cout << (f ? "," : "");
+            printJsonNumber(v);
             grads += (f || i ? "," : "");
             std::string g = "[";
-            for (size_t k = 0; k < grad.size(); ++k) { snprintf(buf, sizeof buf, "%.17g", grad[k]); g += (k ? "," : ""); g += buf; }
+            for (size_t k = 0; k < grad.size(); ++k) { g += (k ? "," : ""); g += formatJsonNumber(grad[k]); }
             grads += g + "]";
           }
           std::cout << "]";
@@ -297,10 +404,13 @@ int main(int argc0, char** argv0) {
         if ((int)rot.size() != P || (int)trans.size() != P || (int)eps.size() != P)
           throw std::runtime_error("draws.step particle count mismatch at step " + std::to_string(k));
       };
-      draws.uniform = [&](int k, int) {
+      draws.uniform = [&](int k, int groups) {
         if (k < 0 || (size_t)k >= uniArr.a.size())
           throw std::runtime_error("draws.uniform missing step " + std::to_string(k));
-        return flat(uniArr.a[(size_t)k]);
+        auto u = flat(uniArr.a[(size_t)k]);
+        if (groups < 0 || u.size() < (size_t)groups)
+          throw std::runtime_error("draws.uniform step " + std::to_string(k) + " shorter than groups");
+        return u;
       };
       const double SD = 16;
       Denoise toy = [&](const Particles& x, double sigma, const Particles*) {
@@ -417,17 +527,15 @@ int main(int argc0, char** argv0) {
       try {
         specs = potentialSpecs(parseSimpleYaml(readAll(argv[2])));
       } catch (const std::exception& e) {
-        std::string m;
-        for (char c : std::string(e.what())) { if (c == '"' || c == '\\') m += '\\'; m += c; }
-        std::cout << "{\"error\":\"" << m << "\"}\n";
+        std::cout << "{\"error\":\"" << escapeJsonString(e.what()) << "\"}\n";
         return 0;
       }
       std::cout << "{\"kinds\":[";
-      for (size_t i = 0; i < specs.size(); ++i) std::cout << (i ? "," : "") << "\"" << specs[i].kind << "\"";
+      for (size_t i = 0; i < specs.size(); ++i) std::cout << (i ? "," : "") << "\"" << escapeJsonString(specs[i].kind) << "\"";
       std::cout << "],\"tolerance\":[";
       for (size_t i = 0; i < specs.size(); ++i) {
-        char buf[40]; snprintf(buf, sizeof buf, "%.17g", specs[i].sigmaTolerance);
-        std::cout << (i ? "," : "") << (std::isnan(specs[i].sigmaTolerance) ? "null" : buf);
+        std::cout << (i ? "," : "");
+        printJsonNumber(specs[i].sigmaTolerance);
       }
       std::cout << "],\"at\":[";
       for (int k = 0; k <= 20; ++k) {
@@ -438,8 +546,8 @@ int main(int argc0, char** argv0) {
         for (auto& name : paramNames()) {
           std::cout << ",\"" << name << "\":[";
           for (size_t i = 0; i < specs.size(); ++i) {
-            char buf[40]; snprintf(buf, sizeof buf, "%.17g", p.buffers[name][i]);
-            std::cout << (i ? "," : "") << (std::isnan(p.buffers[name][i]) ? "null" : buf);
+            std::cout << (i ? "," : "");
+            printJsonNumber(p.buffers[name][i]);
           }
           std::cout << "]";
         }

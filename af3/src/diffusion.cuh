@@ -6042,6 +6042,49 @@ inline std::string qkvgWeightV512(const std::string& pre, int C, int Wd) {
   }
   return key;
 }
+#include "chai_qkv_nogate.h"
+#if LF_CHAI_QKV_NOGATE
+__global__ void scaleQkvV512K(const half* __restrict__ src, half* __restrict__ dst, int C, int wd) {
+  size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t total = (size_t)C * 3 * wd;
+  if (idx >= total) return;
+  const int col = (int)(idx % (size_t)(3 * wd));
+  half v = src[idx];
+  if (col >= 2 * wd) v = __float2half(__half2float(v) * (1.f / 512.f));
+  dst[idx] = v;
+}
+inline std::string qkvWeightV512(const std::string& pre, int C, int Wd) {
+  std::string key = pre + ".qkv_v512~";
+  if (!WH.count(key)) {
+    std::string base = concatColumns(pre + ".qkv~", C, {{pre + ".qProjection", Wd, false},
+                                                         {pre + ".kProjection", Wd, false},
+                                                         {pre + ".vProjection", Wd, false}});
+    const half* src = Wh(base);
+    const size_t total = (size_t)C * 3 * Wd;
+    const bool cap = capturingNow();
+    half* d = nullptr;
+    if (cap) {
+      static LF_TLS cudaStream_t side = nullptr;
+      cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+      CK(cudaThreadExchangeStreamCaptureMode(&mode));
+      if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+      d = dallocT<half>(total);
+      scaleQkvV512K<<<blocks(total), 256, 0, side>>>(src, d, C, Wd);
+      CK(cudaGetLastError());
+      CK(cudaStreamSynchronize(side));
+      CK(cudaThreadExchangeStreamCaptureMode(&mode));
+    } else {
+      d = poolAllocT<half>(total);
+      WH_POOL.insert(d);
+      scaleQkvV512K<<<blocks(total), 256, 0, STREAM>>>(src, d, C, Wd);
+      pdlMarkPack();
+    }
+    WLEN[key] = total;
+    WH[key] = d;
+  }
+  return key;
+}
+#endif
 
 // q and k LayerNormed over each token's whole heads x dimension row, two-pass, scale and offset
 // (rf3's kq_norm: after the projection and its bias, before the key_dim scaling); a block per row.
@@ -6880,7 +6923,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     // helixfold3 rotates q (its bias in) and k by the token's index (colabfold-jax SEQ_INDEX_ROPE), in the f16 [q | k | v | g] rows
     const bool rope = M.flag("trunk.dialect.seqIndexRope");
     const bool blk16 = std::is_same_v<T, half> && !tok && !shardedQ && C == 768 && diffBlk16Active();
-    bool useO8 = false, useO8Lt = false, qkvOnly = false;
+    bool useO8 = false, useO8Lt = false, qkvOnly = false, tokNoGateOk = false;
     if constexpr (std::is_same_v<T, half>) {
       const bool on = fp8Denoiser() && true && true
                              && true;
@@ -6920,6 +6963,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 && dgemm90::useF16QkvChai((int)grows, C, 3 * Wd)
 #endif
                 ;
+#if LF_CHAI_QKV_NOGATE && defined(LF_AF3_MAIN_TU) && !defined(LF_EF2_BUILD)
+      tokNoGateOk = tokenAttention && ADA_RAW && !kqNorm && !rope && !blk16 && !fp8Denoiser() && !useO8 && !useO8Lt &&
+                    grows > 1536 && C == 768 && Wd == 768 &&
+                    tk90::qkvNoGateTakes(n, heads, NS, tri90::smCount(),
+                                         lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD,
+                                         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD);
+      if (tokNoGateOk) qkvOnly = true;
+#endif
 #if LF_CHAI_DIFF_SM12 && LF_FG2R48_L2_SM12 && LF_DT_F16_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
       if (!qkvOnly && chaiQkvOnlyBudget && ADA_RAW && (ccOf() == 120 || ccOf() == 121) && !tok && !shardedQ &&
           MASK_ALL_ONES && !FLASH_QHI && !flashRegStaged() && !kqNorm && !rope &&
@@ -7176,7 +7227,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #ifndef LF_TOK_V512_KQNORM
 #define LF_TOK_V512_KQNORM 1
 #endif
-    const bool useTokV512 = std::is_same_v<T, half> && !qkvOnly && !shardedQ && !tok && (LF_TOK_V512_KQNORM || !kqNorm) && !rope && !qkv8 &&
+    const bool useTokV512 = std::is_same_v<T, half> && (!qkvOnly || tokNoGateOk) && !shardedQ && !tok && (LF_TOK_V512_KQNORM || !kqNorm) && !rope && !qkv8 &&
                             MASK_ALL_ONES && (tc.stride % 8 == 0) && tk90::use(n, NS) && tk90::wantV512(n, heads, D, NS);
     // (off: token attention's e4m3 V^T, --fp8 --approx at five samples. Its kernels hold a row's peak at -2048, under which
     //  Boltz-2's first step sums no weight at all, so every fold ran twice; at -8192 none does, and pLDDT is still 0.9-2.4 below
@@ -7404,14 +7455,28 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         fp8GemmTN(NQ, (int)grows, C, 1.f / (qkv8Sc * w8.second), w8.first, C, 0, x8, C, 0, qkvg, NQ, 0, 1, CUDA_R_16F);
       }
     } else if (qkvOnly) {
+#if LF_CHAI_QKV_NOGATE
+      std::string wq = useTokV512
+          ? qkvWeightV512(B, C, Wd)
+          : concatColumns(B + ".qkv~", C, {{B + ".qProjection", Wd, false}, {B + ".kProjection", Wd, false},
+                                           {B + ".vProjection", Wd, false}});
+#else
       auto wq = concatColumns(B + ".qkv~", C, {{B + ".qProjection", Wd, false}, {B + ".kProjection", Wd, false},
                                                 {B + ".vProjection", Wd, false}});
+#endif
       bool qDone = false;
       if constexpr (std::is_same_v<T, half>) {
         if (!tok && dgemm90::useF16QkvChai((int)grows, C, 3 * Wd)) {
           dgemm90::runF16QkvChai(at(x, C), ptc::kMajor(Wh(wq), C, 3 * Wd), at(qkvg, 3 * Wd), (int)grows);
           qDone = qkvEarly = true;
         }
+#if LF_CHAI_QKV_NOGATE
+        if (tokNoGateOk && !qDone && !tok && hopperKernels() && grows > 1536 && C == 768 && Wd == 768 &&
+            (((uintptr_t)at(qkvg, 3 * Wd) & 15) == 0)) {
+          dgemm90::launchF16ZeroY192(at(x, C), ptc::kMajor<true>(Wh(wq), C, 3 * Wd), at(qkvg, 3 * Wd), (int)grows, 3 * Wd, C);
+          qDone = qkvEarly = true;
+        }
+#endif
       }
       if (!qDone) diffLinear16F<T>(blk16, x, qkvg, grows, C, 3 * Wd, wq);
     } else {
@@ -7651,10 +7716,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         } else
 #endif
         {
-          tk90::TOK90_RAN = false; tk90::TOK90_BIAS_E8 = tc.biasIsE8;
+          tk90::TOK90_RAN = false; tk90::TOK90_V512 = useTokV512; tk90::TOK90_BIAS_E8 = tc.biasIsE8;
           tk90::TOK90_BIASPRE = qkvEarly && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
           tk90::run<true>(qkvg, biasPtr, tc.stride, o, n, heads, NS, 1.f / sqrtf((float)D), W(B + ".qBias"));
-          tk90::TOK90_BIASPRE = false; tk90::TOK90_BIAS_E8 = false;
+          tk90::TOK90_BIASPRE = false; tk90::TOK90_V512 = false; tk90::TOK90_BIAS_E8 = false;
           if (tc.biasIsE8 && !tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not consume E4M3 bias\n"); lfExit(1); }
         }
       } else if (!shardedQ || sh::DROWS) {

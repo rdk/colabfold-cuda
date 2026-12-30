@@ -33,6 +33,7 @@
 #ifndef LF_DG_BOUNDS_CLIFF
 #define LF_DG_BOUNDS_CLIFF 1
 #endif
+#include "chai_qkv_nogate.h"
 
 // two f32 to e4m3, saturating (an instruction from sm_89 on; an older card's build of this unit has the kernels, never launched)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
@@ -5449,7 +5450,7 @@ DG90_IMPL void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, 
     }
   }
 #endif
-  if (qkv128x256 && N == 3072 && K == 768 && M > 1536 &&
+  if (qkv128x256 && (N == 3072 || (LF_CHAI_QKV_NOGATE && N == 2304)) && K == 768 && M > 1536 &&
       (qkv128x256 >= 2 || (8 * w128 < 9 * w192 && 8 * w128 < 12 * w256))) {
     constexpr int BM = 128, BN = 256, BK = 64, ST = 4;
     constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
@@ -5474,7 +5475,7 @@ DG90_IMPL void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, 
     }
     return;
   }
-  if (qkv192x256 && N == 3072 && K == 768 && M > 1536 && (qkv192x256 >= 2 || 4 * w256 <= 3 * w192)) {
+  if (qkv192x256 && (N == 3072 || (LF_CHAI_QKV_NOGATE && N == 2304)) && K == 768 && M > 1536 && (qkv192x256 >= 2 || 4 * w256 <= 3 * w192)) {
     constexpr int BM = 192, BN = 256, BK = 64, ST = 4;
     constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
     static_assert(smem <= 232448, "f16Tile192x256WsPersistK smem");

@@ -15,11 +15,14 @@ the model (reference-conformers.json, beside this file), not a second table that
 component with no conformer is a ligand, and its bonds must be GIVEN (the dictionary's): guessing them from the
 prediction would score the fold against itself and always pass.
 """
+import http.client
 import json
 import math
 import os
 import re
 import sys
+import time
+import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -121,6 +124,19 @@ def parse_pdb_residues(text):
         if name not in current["atoms"]:
             current["atoms"][name] = pos       # an alternate location: the first one counts (matches af3/score.py)
     return residues
+
+
+def download(url, tries=4, pause=5):
+    """The text at url. A dropped connection or a busy server gets another try; an answer such as 404 does not."""
+    for left in range(tries - 1, -1, -1):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as r:
+                return r.read().decode()
+        except (OSError, http.client.HTTPException) as e:
+            if left == 0 or (isinstance(e, urllib.error.HTTPError) and e.code < 500 and e.code != 429):
+                raise
+            time.sleep(pause)
+            pause *= 2
 
 
 def ccd_url(code):
@@ -342,8 +358,7 @@ def main():
         code = code.strip().upper()
         if not code or code in components:
             continue
-        with urllib.request.urlopen(ccd_url(code), timeout=60) as r:
-            components[code] = component_bonds(*component_atoms_and_bonds(r.read().decode()))
+        components[code] = component_bonds(*component_atoms_and_bonds(download(ccd_url(code))))
     with open(pdb_path) as f:
         text = f.read()
     atom_count = 0

@@ -139,6 +139,66 @@ class NativeDumpTests(unittest.TestCase):
         self.assertEqual(marker.read_bytes(), b"keep")
         self.assertEqual(set(self.root.iterdir()), {self.data, self.index, marker})
 
+    def test_malformed_lines_and_nonfinite_metadata_raise_value_error(self):
+        for bad in (
+            "t",
+            "m meta/tokens",
+            "m meta/tokens 2 extra",
+            "t aatype 0",
+            "t aatype 0 1 extra",
+            "i aatype abc 1",
+            "m meta/tokens nan",
+            "m meta/tokens inf",
+            "m meta/tokens -inf",
+        ):
+            with self.subTest(bad=bad):
+                self.index.write_text(bad + "\n", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    oracle.read_native(self.root)
+
+    def test_partial_trailing_bytes_rejected(self):
+        raw = self.data.read_bytes()
+        self.data.write_bytes(raw[:-1])
+        self.check_invalid("i aatype 0 3")
+        self.index.write_text("i aatype 0 2\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "multiple of 4"):
+            oracle.read_native(self.root)
+        self.data.write_bytes(raw + b"\x00")
+        self.index.write_text("i aatype 0 3\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "multiple of 4"):
+            oracle.read_native(self.root)
+
+    def test_little_endian_round_trip_from_big_endian_input(self):
+        big = np.array([1.25, -2.5, 0.0, 3.5], dtype=">f4")
+        oracle.write_native(self.root, {"vals": big})
+        expected = big.astype("<f4")
+        self.assertEqual(self.data.read_bytes(), expected.tobytes())
+        got = oracle.read_native(self.root)
+        self.assertEqual(got["vals"].dtype, np.dtype("<f4"))
+        np.testing.assert_array_equal(got["vals"], expected)
+
+        ints = np.array([-7, 0, 42], dtype="<i4")
+        self.data.write_bytes(ints.tobytes())
+        self.index.write_text("i aatype 0 3\n", encoding="utf-8")
+        got_int = oracle.read_native(self.root)
+        self.assertEqual(got_int["aatype"].dtype, np.dtype("<i4"))
+        np.testing.assert_array_equal(got_int["aatype"], ints)
+
+    def test_write_native_rejects_nonfinite_without_overwriting_valid_dump(self):
+        oracle.write_native(self.root, {"o/full/pair": [1.0, 2.0]})
+        before = self.index.read_bytes(), self.data.read_bytes()
+        for label, bad in (
+            ("nan", [1.0, float("nan")]),
+            ("inf", [float("inf")]),
+            ("ninf", [float("-inf")]),
+            ("overflow", np.array([1e39], dtype=np.float64)),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(ValueError, "o/full/pair"):
+                    oracle.write_native(self.root, {"o/full/pair": bad})
+                self.assertEqual((self.index.read_bytes(), self.data.read_bytes()), before)
+                np.testing.assert_array_equal(oracle.read_native(self.root)["o/full/pair"], [1.0, 2.0])
+
 
 def pass_log(i, pair="2.000e-06", atoms="3.000e-06"):
     return (f"pass {i}:\n  pair                         relRMS {pair}\n"

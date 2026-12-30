@@ -4,8 +4,14 @@
 // into one persistent TMA+wgmma kernel, optionally writing K8/Q8/G8 directly into flash90's gated e4m3 path.
 // Controls: AF3_GINW90=0 disables; AF3_GINW90_Q8=0 writes f16 Q/K/V/G instead of e4m3 Q/K/G + f16 V.
 #pragma once
+#ifndef LF_MOL1_SHORT320
+#define LF_MOL1_SHORT320 0   // Mol-1 narrow trunk, Hopper 16-bit 193..256 only (ginw90_short320.cuh)
+#endif
 #ifndef LF_GINW16_RS320          // (here, above the LF_GINW90_TU guard: ginw90pp.cuh reads it in ginw90_tu.cu as well as in the main unit)
 #define LF_GINW16_RS320 1          // 320 channels (Mol-1) in 16 bits without --approx: ginw90pp.cuh's input projection; 0: ginw90F16TurnK
+#endif
+#ifndef LF_GINW16_RS320_HACC
+#define LF_GINW16_RS320_HACC 1     // 320 channels (Mol-1) in 16 bits with --approx (HACC): RS-WGMMA + CL2 multicast; 0: ginw90F16K256
 #endif
 #ifndef LF_GOUTW_GIN90
 #define LF_GOUTW_GIN90 1
@@ -1645,8 +1651,15 @@ static_assert(smemBytes16_256<320>() <= 232448 && smemBytes16_256<384>() <= 2324
               smemBytes16_256<448>() <= 232448 && smemBytes16_256<512>() <= 232448, "ginw90 f16 256 shared memory");
 
 // Pure 16-bit Hopper WGMMA (m64n256k16.f32/f16.f16.f16 + m64n16k16 bias, zero section padding, 8-lane LDG.128/STS.128 LN).
+#if LF_MOL1_SHORT320
+constexpr int SHORT320_LN_SMEM = BM * 320 * 2 + nslot16_256<320>() * 2048 + 256;
+template <int C, bool HACC = false, bool STAGE_X = false>
+__global__ void __launch_bounds__(NTHR, STAGE_X ? 2 : 1) ginw90F16K256(const __grid_constant__ Params p) {
+#else
 template <int C, bool HACC = false>
 __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__ Params p) {
+  [[maybe_unused]] constexpr bool STAGE_X = false;
+#endif
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int KC = C / 64;             // 5, 6, 7, or 8 slabs of 128 x 64 half (16 KB each)
   constexpr int NB = (4 * C) / 256;      // 5, 6, 7, or 8 exact 256-col blocks (zero padding!)
@@ -1654,9 +1667,10 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
   constexpr int STGN = stgn16_256<C>();
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;                                       // 80/96/112/128 KB: KC slabs of [128][64] half
-  uint8_t* sW = sX + BM * C * 2;                            // NSL x 32 KB weight ring
-  uint8_t* sStage = sW + NSL * SLOT256;                     // 2 x STGN x 8 KB staging ring
-  uint64_t* bars = reinterpret_cast<uint64_t*>(sStage + NCWG * STGN * STG_BUF);
+  uint8_t* sW = sX + BM * C * 2;                            // NSL slots for weights
+  constexpr int biasPitch = STAGE_X ? 2048 : SLOT256;
+  uint8_t* sStage = sW + NSL * biasPitch;                    // No QKV store ring in the LN + bias pass
+  uint64_t* bars = reinterpret_cast<uint64_t*>(sStage + (STAGE_X ? 0 : NCWG * STGN * STG_BUF));
   uint64_t *wFull = bars, *wEmpty = bars + NSL;
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -1671,12 +1685,12 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
   __syncthreads();
 
   if (wg == 0) {
-    setmaxnreg_dec<24>();
+    if constexpr (!STAGE_X) setmaxnreg_dec<24>();
     if (warp == 0 && lane == 0) {
       uint32_t w = 0;
       for (int t = 0; t < nIter; ++t) {
         const size_t row0 = ((size_t)blockIdx.x + (size_t)t * gridDim.x) * BM;
-        const int b0 = row0 < p.wRows ? 0 : NB, b1 = p.bias ? NB + 1 : NB;
+        const int b0 = !STAGE_X && row0 < p.wRows ? 0 : NB, b1 = p.bias ? NB + 1 : NB;
         for (int b = b0; b < b1; ++b) {
           const bool isB = (b == NB);
 #pragma unroll
@@ -1685,7 +1699,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
             if (u > 0) { mbar_wait(wEmpty + s, (u - 1) & 1); }
             if (isB) {
               mbar_expect(wFull + s, 2048u);
-              tma_load_3d(sW + s * SLOT256, &p.tm_o8, wFull + s, 64 * kc, 0, 0);
+              tma_load_3d(sW + s * biasPitch, &p.tm_o8, wFull + s, 64 * kc, 0, 0);
             } else {
               mbar_expect(wFull + s, SLOT256);
               tma_load_3d(sW + s * SLOT256, &p.tm_w, wFull + s, 64 * kc, 256 * b, 0);
@@ -1698,7 +1712,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
     return;
   }
 
-  setmaxnreg_inc<240>();
+  if constexpr (!STAGE_X) setmaxnreg_inc<240>();
   const int cw = wg - 1, wiw = warp & 3, g = lane >> 2, q = lane & 3;
   const int sg = lane >> 3, slane = lane & 7;
   const unsigned sgMask = 0xffu << (sg * 8);
@@ -1791,7 +1805,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
       const int s0 = w % NSL;
       mbar_wait(wFull + s0, (w / NSL) & 1);
       wgmma_fence();
-      chunk16f16<1>(a, smem_desc128(sX_u + (uint32_t)(cw * 8192)), smem_desc128(sW_u + (uint32_t)(s0 * SLOT256)));
+      chunk16f16<1>(a, smem_desc128(sX_u + (uint32_t)(cw * 8192)), smem_desc128(sW_u + (uint32_t)(s0 * biasPitch)));
       wgmma_commit();
       ++w;
 #pragma unroll
@@ -1799,7 +1813,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
         const int s = w % NSL, ps = (w - 1) % NSL;
         mbar_wait(wFull + s, (w / NSL) & 1);
         wgmma_fence();
-        chunk16f16<0>(a, smem_desc128(sX_u + (uint32_t)(kc * 16384 + cw * 8192)), smem_desc128(sW_u + (uint32_t)(s * SLOT256)));
+        chunk16f16<0>(a, smem_desc128(sX_u + (uint32_t)(kc * 16384 + cw * 8192)), smem_desc128(sW_u + (uint32_t)(s * biasPitch)));
         wgmma_commit();
         wgmma_wait1();
         __syncwarp();
@@ -2003,7 +2017,26 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
       if (lane == 0) { mbar_arrive(wEmpty + (w - 1) % NSL); }
     };
 
-    if (row0 < p.wRows) {
+#if LF_MOL1_SHORT320
+    if constexpr (STAGE_X) {
+      // The producer only issues 2 KiB bias panels in this pass. Publish the
+      // identical rounded LN panel in attention order, including for columns.
+      // One consumer WG owns each half of sX until both readers have finished.
+      static_assert(C == 320 && HACC);
+      if (elect) {
+#pragma unroll
+        for (int kc = 0; kc < KC; ++kc)
+          tma_store_3d(&p.tm_o, sX + kc * 16384 + cw * 8192, kc * 64, (int)wg0, 0);
+        tma_commit();
+      }
+      float accB[8];
+      runBias16(accB);
+      storeBias16(accB);
+      if (elect) tma_wait_all();   // t>0 starts with the WG rendezvous
+      continue;
+    }
+#endif
+    if (!STAGE_X && row0 < p.wRows) {
       if constexpr (HACC) {
         uint32_t accH0[64], accH1[64];
         runOne256H(accH0);
@@ -2339,6 +2372,16 @@ void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Params& p, c
 void launchE4_128TU(int C, unsigned grid, bool k8q8, const Params& p, cudaStream_t stream);
 #endif
 
+#if LF_MOL1_SHORT320
+struct Short320 {
+  void* out = nullptr;
+  float scale = 0;
+  bool trOut = false, done = false;
+};
+bool launchShort320TU(Params p, unsigned grid, const half* w16, half* x,
+                      const Short320& to, cudaStream_t stream, bool capturing);
+#endif
+
 #if !defined(LF_GINW90_TU)
 #if LF_GINW90_COL_WRES && LF_GOUTW_LN90
 inline const uint8_t* getColWres320(const uint8_t* w8) {
@@ -2396,6 +2439,9 @@ inline bool use(int C, int NQ, size_t rows, int heads) {
 inline bool run(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int C, int NQ,
                 const float* gateBias, half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias,
                 int heads, int stride, bool swap, size_t whi, float qScaleLog2e = 0.f, float vs = 1.f, uint8_t* kvPack = nullptr, float q8s = 0.f, const float* vBias16 = nullptr
+#if LF_MOL1_SHORT320 && defined(LF_AF3_MAIN_TU)
+                , Short320* sh = nullptr
+#endif
 #if LF_GOUTW_GIN90
                 , const RowInput* fromRow = nullptr
 #endif
@@ -2450,8 +2496,16 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       }
 #endif
 #if defined(LF_AF3_MAIN_TU)
+#if LF_MOL1_SHORT320
+      if (sh && sh->out && hacc && C == 320 && heads == 10 && q0 == 0 && wRows == rows &&
+          rows == (size_t)n * n && bias && !gateBias && !kvPack && !vBias16 && vs == 1.f && q8s == 0.f &&
+          launchShort320TU(p, grid, w16, out, *sh, STREAM, capturingNow())) {
+        sh->done = true;
+        return true;
+      }
+#endif
 #if LF_GINW16_RS
-      if (C == 384 || (LF_GINW16_RS320 && C == 320 && !hacc)) {
+      if (C == 384 || (LF_GINW16_RS320 && C == 320 && (!hacc || LF_GINW16_RS320_HACC))) {
         p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)NQ, 1},
                             {(uint64_t)C * 2, (uint64_t)NQ * C * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
         launchF16RS128TU(C, hacc, tri90::smCount(), p, STREAM);

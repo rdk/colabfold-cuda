@@ -9,6 +9,11 @@
 #ifndef LF_MOL1_TMA_LIVE
 #define LF_MOL1_TMA_LIVE 2
 #endif
+// The same in 16 bits, C 320, 384 and 448. A stand-in plane (liveunits.cuh) is zero before the center norm, so its product is not
+// formed and the output kernel's TMA box supplies the zeros. 2: the input kernel leaves out whole 32-plane tiles of them as well.
+#ifndef LF_TRI16_LIVE_H90
+#define LF_TRI16_LIVE_H90 2
+#endif
 #ifndef LF_TRI_KTAIL   // (Mol-1's 320/448: the zero-fill half of the last 128-channel block skipped; 0 = the full block, the control)
 #define LF_TRI_KTAIL 1
 #endif

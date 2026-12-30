@@ -151,6 +151,11 @@ class GateTests(Files):
 
 
 class ScratchProofTests(Files):
+    def baseline_stub(self):
+        def choose(*args, **kwargs):
+            return str(self.tmp / "baseline.json")
+        return SimpleNamespace(cuda_baseline=choose, baseline=choose)
+
     def subject(self, *args):
         gate = SimpleNamespace(fold_cases=lambda: [("known", [], None)])
         served = load("served.py")
@@ -192,6 +197,29 @@ class ScratchProofTests(Files):
             with self.subTest(a=a, b=b):
                 self.assertEqual(self.run_proof("--modes=0,1", first=a, second=b)[0], 1)
         self.assertEqual(self.run_proof("--modes=0,1", first=b"HETATM  x\n", second=b"HETATM  x\n")[0], 0)
+
+    def test_repeat_detects_same_resident_drift_in_every_mode(self):
+        first, middle, last = [self.tmp / f"{name}.pdb" for name in ("first", "middle", "last")]
+        first.write_bytes(b"ATOM  a\nHETATM  b\n")
+        middle.write_bytes(b"ATOM  other\n")
+        m = self.subject("--modes=0,1", "--repeat")
+        m.gate.fold_cases = lambda: [("a", [], None), ("b", [], None)]
+        m.cold = lambda mode, run, name, inputs: (first if name == "a" else middle, "ok")
+
+        def served(mode, run, model, order, tag):
+            self.assertEqual([name for name, _ in order], ["a", "b", "a"])
+            return [("#1 a", first), ("#2 b", middle), ("#3 a", last)], None
+
+        m.served_run = served
+        last.write_bytes(b"REMARK  later job\n" + first.read_bytes())
+        self.assertEqual(cli(m)[0], 0)
+        last.write_bytes(b"ATOM  a\nHETATM  stale\n")
+        status, out = cli(m)
+        self.assertEqual(status, 1)
+        self.assertIn("repeated job #3 a differs from #1 a", out)
+        self.assertNotIn("all identical", out)
+        m.REPEAT = False
+        self.assertEqual(cli(m)[0], 0)
 
     def test_relative_temp_for_child_with_different_cwd(self):
         m = self.subject("--tmp=" + os.path.relpath(self.tmp))
@@ -274,7 +302,7 @@ class ScratchProofTests(Files):
         self.assertEqual(code, 0)
         self.assertIn("usage:", out)
 
-        baseline_stub = SimpleNamespace(cuda_baseline=lambda *a, **kw: str(self.tmp / "baseline.json"))
+        baseline_stub = self.baseline_stub()
         with patch.object(sys, "path", sys.path[:]), patch.dict(sys.modules, {"gate_baseline": baseline_stub}):
             m.configure(["--port", "af2", "--no-build", f"--tmp={self.tmp}"])
             self.assertEqual(m.PORT, "af2")
@@ -286,7 +314,7 @@ class ScratchProofTests(Files):
             self.assertEqual(Path(m.gate.__file__).resolve(), (ROOT / "af2/gate.py").resolve())
 
     def test_space_separated_tmp_flag_imports_real_port_gates(self):
-        baseline_stub = SimpleNamespace(cuda_baseline=lambda *a, **kw: str(self.tmp / "baseline.json"))
+        baseline_stub = self.baseline_stub()
         spec = importlib.util.spec_from_file_location("scratch_proof_tmp_space", ROOT / "dev/scratch_proof.py")
         m = importlib.util.module_from_spec(spec)
         with patch.object(sys, "argv", ["pytest"]):
@@ -299,7 +327,7 @@ class ScratchProofTests(Files):
                 m.configure(["--port", port, "--tmp", str(self.tmp), "--no-build"])
                 self.assertEqual(m.PORT, port)
                 self.assertEqual(Path(m.gate.__file__).resolve(), (ROOT / f"{port}/gate.py").resolve())
-                self.assertEqual(m.gate.TMP, str(self.tmp.resolve()))
+                self.assertEqual(m.gate.TMP, os.path.abspath(self.tmp))
 
     def test_explicit_empty_argv_resets_prior_configuration(self):
         m = self.subject("--modes=0,1")

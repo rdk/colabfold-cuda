@@ -160,13 +160,22 @@ __global__ void __launch_bounds__(128, 4) biasTileK(
 #endif
 }
 
+#ifndef LF_FL_SEER_BIAS_MASK_GRID_2D
+#define LF_FL_SEER_BIAS_MASK_GRID_2D 0
+#endif
+
 // v2 Selector Stage 1B: Exact #886 tile LSE + 20% per-row rescue from L2-resident rowLse (0 diffs vs #886).
 __global__ void __launch_bounds__(256, 4) biasMaskK(
     const float* __restrict__ rowLse, const uint8_t* __restrict__ tileBad,
     int n, int tiles, uint32_t* __restrict__ mask886) {
 #if LF_FL90
+#if LF_FL_SEER_BIAS_MASK_GRID_2D
+  const int h = (int)blockIdx.y;
+  const int qt = (int)blockIdx.x;
+#else
   const int h = (int)blockIdx.x / tiles;
   const int qt = (int)blockIdx.x - h * tiles;
+#endif
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int q0 = qt * 64, qEnd = min(n, q0 + 64), qCnt = qEnd - q0;
   const uint32_t fullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
@@ -2712,7 +2721,11 @@ void launchSelectorTU(const half* bias, bool biasT, int n, int stride, int heads
   if (heads != 4 || tiles < 4 || tiles > MAX_TILES || rg4 > MAX_RG4) return;
   if (biasT) biasTileK<true><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, tiles, rowLse, bMax, tileBad);
   else       biasTileK<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, tiles, rowLse, bMax, tileBad);
+#if LF_FL_SEER_BIAS_MASK_GRID_2D
+  biasMaskK<<<dim3(tiles, heads), 256, 0, stream>>>(rowLse, tileBad, n, tiles, mask886);
+#else
   biasMaskK<<<heads * tiles, 256, 0, stream>>>(rowLse, tileBad, n, tiles, mask886);
+#endif
   seerRg4MaskK<<<rg4, 256, 0, stream>>>(n, tiles, LF_FL_SP_SEER_K, (uint32_t)LF_FL_SP_DIAG, qMean, kBox, bMax, mask886, spBuf);
 }
 

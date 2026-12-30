@@ -2077,10 +2077,23 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
     compDone.init((size_t)m);
     struct SvIdx { std::string_view sv; uint32_t idx; };
     std::vector<SvIdx> byNameVec;
-    std::vector<std::string_view> namesSv, sortedSv, retainedSv;
-    std::vector<const std::vector<std::string>*> valid;
+    struct RefHashSlot { std::string_view sv; uint32_t col; uint32_t stamp; };
+    std::vector<RefHashSlot> refHash;
+    uint32_t refHashStamp = 0;
+    std::vector<uint32_t> seenColStamp;
+    uint32_t rowStamp = 0;
+    std::vector<int64_t> refAtomIdx;
+    std::vector<uint32_t> validRows;
+    std::vector<uint32_t> validRowCols;
+    std::vector<uint8_t> isRetainedCol;
     std::vector<size_t> cols;
     std::vector<uint32_t> colRefIdx;
+
+    auto svHash64 = [](std::string_view sv) noexcept -> uint64_t {
+      uint64_t h = 14695981039346656037ULL;
+      for (unsigned char ch : sv) { h ^= ch; h *= 1099511628211ULL; }
+      return h;
+    };
 
     auto findByName = [&](std::string_view sv) -> int64_t {
       auto it = std::lower_bound(byNameVec.begin(), byNameVec.end(), sv,
@@ -2111,10 +2124,26 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
 
       const auto& ref = namings[0];
       const size_t width = ref.size();
-      namesSv.resize(width);
-      for (size_t q = 0; q < width; ++q) namesSv[q] = ref[q];
-      std::sort(namesSv.begin(), namesSv.end());
-      if (std::adjacent_find(namesSv.begin(), namesSv.end()) != namesSv.end()) continue;
+      size_t hCap = 16;
+      while (hCap < width * 2 + 4) hCap <<= 1;
+      if (refHash.size() < hCap) { refHash.assign(hCap, {{}, 0, 0}); refHashStamp = 1; }
+      else if (++refHashStamp == 0) {
+        for (auto& sl : refHash) sl.stamp = 0;
+        refHashStamp = 1;
+      }
+      const size_t hMask = hCap - 1;
+      bool dupRef = false;
+      for (size_t q = 0; q < width; ++q) {
+        const std::string_view sv = ref[q];
+        size_t pos = (size_t)svHash64(sv) & hMask;
+        while (refHash[pos].stamp == refHashStamp) {
+          if (refHash[pos].sv == sv) { dupRef = true; break; }
+          pos = (pos + 1) & hMask;
+        }
+        if (dupRef) break;
+        refHash[pos] = {sv, (uint32_t)q, refHashStamp};
+      }
+      if (dupRef) continue;
 
       byNameVec.clear();
       for (int k2 = k; k2 >= 0; k2 = nextSameComp[k2]) {
@@ -2132,49 +2161,68 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
       }
       byNameVec.resize(uOut);
 
-      valid.clear();
-      valid.push_back(&ref);
+      refAtomIdx.resize(width);
+      for (size_t q = 0; q < width; ++q) refAtomIdx[q] = findByName(ref[q]);
+
+      if (seenColStamp.size() < width) seenColStamp.assign(width, 0);
+      validRows.clear();
+      validRowCols.clear();
+      validRows.push_back(0);
+      validRowCols.reserve(namings.size() * width);
+      for (size_t q = 0; q < width; ++q) validRowCols.push_back((uint32_t)q);
+
       for (size_t r = 1; r < namings.size(); ++r) {
         if (namings[r].size() != width) continue;
-        sortedSv.resize(width);
-        for (size_t q = 0; q < width; ++q) sortedSv[q] = namings[r][q];
-        std::sort(sortedSv.begin(), sortedSv.end());
-        if (sortedSv == namesSv) valid.push_back(&namings[r]);
+        if (++rowStamp == 0) { std::fill(seenColStamp.begin(), seenColStamp.end(), 0); rowStamp = 1; }
+        const size_t baseOff = validRowCols.size();
+        validRowCols.resize(baseOff + width);
+        bool okRow = true;
+        for (size_t q = 0; q < width; ++q) {
+          const std::string_view sv = namings[r][q];
+          size_t pos = (size_t)svHash64(sv) & hMask;
+          uint32_t col = UINT32_MAX;
+          while (refHash[pos].stamp == refHashStamp) {
+            if (refHash[pos].sv == sv) { col = refHash[pos].col; break; }
+            pos = (pos + 1) & hMask;
+          }
+          if (col == UINT32_MAX || seenColStamp[col] == rowStamp) { okRow = false; break; }
+          seenColStamp[col] = rowStamp;
+          validRowCols[baseOff + q] = col;
+        }
+        if (okRow) validRows.push_back((uint32_t)r);
+        else validRowCols.resize(baseOff);
       }
 
       cols.clear();
       colRefIdx.clear();
-      retainedSv.clear();
+      isRetainedCol.assign(width, 0);
+      const size_t nValid = validRows.size();
       for (size_t q = 0; q < width; ++q) {
+        const int64_t refI = refAtomIdx[q];
+        if (refI < 0) continue;
         bool all = true;
-        int64_t refI = -1;
-        for (size_t vi = 0; vi < valid.size(); ++vi) {
-          const int64_t found = findByName((*valid[vi])[q]);
-          if (found < 0) { all = false; break; }
-          if (vi == 0) refI = found;
+        for (size_t vi = 1; vi < nValid; ++vi) {
+          if (refAtomIdx[validRowCols[vi * width + q]] < 0) { all = false; break; }
         }
         if (all) {
           cols.push_back(q);
           colRefIdx.push_back((uint32_t)refI);
-          retainedSv.push_back(ref[q]);
+          isRetainedCol[q] = 1;
         }
       }
       if (cols.empty()) continue;
-      std::sort(retainedSv.begin(), retainedSv.end());
 
       const uint32_t altsBefore = (uint32_t)altPairOff.size() - 1;
-      for (const auto* nm : valid) {
+      for (size_t vi = 0; vi < nValid; ++vi) {
+        const uint32_t* rowMap = validRowCols.data() + vi * width;
         bool closed = true;
         for (size_t q : cols) {
-          if (!std::binary_search(retainedSv.begin(), retainedSv.end(), std::string_view((*nm)[q]))) {
-            closed = false;
-            break;
-          }
+          if (!isRetainedCol[rowMap[q]]) { closed = false; break; }
         }
         if (!closed) continue;
         for (size_t ci = 0; ci < cols.size(); ++ci) {
           const size_t q = cols[ci];
-          altPairs.push_back({colRefIdx[ci], (uint32_t)findByName((*nm)[q])});
+          altPairs.push_back({colRefIdx[ci], (uint32_t)refAtomIdx[rowMap[q]]});
         }
         altPairOff.push_back((uint32_t)altPairs.size());
       }
@@ -2201,7 +2249,12 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
     std::vector<double> origX, origG;
     std::vector<uint8_t> origValid;
     std::vector<double> origDt, predDp;
-    std::vector<detail::LddtAcc> curExtAcc;
+    std::vector<uint8_t> origIntraHit;
+    std::vector<detail::LddtAcc> curExtAcc, extMemo;
+    std::vector<uint32_t> extMemoStamp;
+    uint32_t memoStamp = 0;
+    std::vector<uint32_t> movedPos, movedStamp;
+    uint32_t mStamp = 0;
     std::vector<size_t> extOff;
     std::vector<double> extXpX, extXpY, extXpZ, extDt, extHi2, extLo2;
 
@@ -2242,8 +2295,10 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
       }
 
       // Precompute symmetric intra-group truth dt (< 15.0, else -1.0) and predicted dp once across all alternatives.
+      const bool useMemo = (aEnd - aBegin) > 1 && K * K <= 65536;
       origDt.assign(K * K, -1.0);
       predDp.assign(K * K, 0.0);
+      if (useMemo) origIntraHit.assign(K * K, (uint8_t)0xFF);
       detail::LddtAcc curAcc;
       for (size_t p1 = 0; p1 < K; ++p1) {
         if (origValid[p1]) origDt[p1 * K + p1] = 0.0;
@@ -2253,6 +2308,7 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
           const double dp = detail::fastSqrt(detail::distSq3(xpCompX[a1], xpCompY[a1], xpCompZ[a1],
                                                              xpCompX[a2], xpCompY[a2], xpCompZ[a2]));
           predDp[p1 * K + p2] = dp;
+          if (useMemo) predDp[p2 * K + p1] = dp;
           if (!origValid[p1] || !origValid[p2]) continue;
           const double d2 = detail::distSq3(origX[p1 * 3 + 0], origX[p1 * 3 + 1], origX[p1 * 3 + 2],
                                             origX[p2 * 3 + 0], origX[p2 * 3 + 1], origX[p2 * 3 + 2]);
@@ -2263,9 +2319,15 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
           origDt[p2 * K + p1] = dt;
           curAcc.c += 2;
           const double d = std::fabs(dt - dp);
-          curAcc.q += 2 * (uint64_t)((d < 0.5) + (d < 1.0) + (d < 2.0) + (d < 4.0));
+          const uint8_t hit = (uint8_t)((d < 0.5) + (d < 1.0) + (d < 2.0) + (d < 4.0));
+          curAcc.q += 2 * (uint64_t)hit;
+          if (useMemo) {
+            origIntraHit[p1 * K + p2] = hit;
+            origIntraHit[p2 * K + p1] = hit;
+          }
         }
       }
+      const detail::LddtAcc curIntraAcc = curAcc;
 
       // Gather `< 15 A` external neighbors ONCE per source slot s in [0, K) and accumulate `curExtAcc[s]`.
       curExtAcc.assign(K, {0, 0});
@@ -2342,42 +2404,127 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
       double bestGain = 0.0;
       bool haveBest = false;
       srcPos.resize(K);
+      if (useMemo) {
+        if (extMemo.size() < K * K) {
+          extMemo.resize(K * K);
+          extMemoStamp.assign(K * K, 0);
+          memoStamp = 1;
+        } else if (++memoStamp == 0) {
+          std::fill(extMemoStamp.begin(), extMemoStamp.end(), 0);
+          memoStamp = 1;
+        }
+        if (movedStamp.size() < K) movedStamp.assign(K, 0);
+      }
 
       for (uint32_t ai = aBegin; ai < aEnd; ++ai) {
         const uint32_t pBegin = altPairOff[ai], pEnd = altPairOff[ai + 1];
         for (size_t p = 0; p < K; ++p) srcPos[p] = (uint32_t)p;
         bool movedAny = false;
+        movedPos.clear();
+        if (useMemo) {
+          if (++mStamp == 0) { std::fill(movedStamp.begin(), movedStamp.end(), 0); mStamp = 1; }
+        }
         for (uint32_t pi = pBegin; pi < pEnd; ++pi) {
           const SwapPair sp = altPairs[pi];
           if (sp.dst != sp.src) {
-            srcPos[idxPos[sp.dst]] = idxPos[sp.src];
+            const uint32_t dp = idxPos[sp.dst];
+            srcPos[dp] = idxPos[sp.src];
             movedAny = true;
+            if (useMemo && movedStamp[dp] != mStamp) {
+              movedStamp[dp] = mStamp;
+              movedPos.push_back(dp);
+            }
           }
         }
         if (!movedAny) continue;
 
         detail::LddtAcc altAcc;
-        for (size_t p1 = 0; p1 < K; ++p1) {
-          const uint32_t s1 = srcPos[p1];
-          if (!origValid[s1]) continue;
-          const size_t rowBase = (size_t)s1 * K;
-          const size_t dpBase = p1 * K;
-          for (size_t p2 = p1 + 1; p2 < K; ++p2) {
-            const double dt = origDt[rowBase + srcPos[p2]];
-            if (dt < 0.0) continue;
-            altAcc.c += 2;
-            const double d = std::fabs(dt - predDp[dpBase + p2]);
-            altAcc.q += 2 * (uint64_t)((d < 0.5) + (d < 1.0) + (d < 2.0) + (d < 4.0));
+        if (useMemo && movedPos.size() * 2 < K) {
+          // Incremental exact intra-group delta over pairs touching moved positions + O(1) memoized external terms.
+          int64_t dq = 0, dc = 0;
+          for (uint32_t p1 : movedPos) {
+            const uint32_t s1 = srcPos[p1];
+            const bool v1 = origValid[s1] != 0;
+            const size_t s1Row = (size_t)s1 * K;
+            const size_t p1Row = (size_t)p1 * K;
+            for (size_t p2 = 0; p2 < K; ++p2) {
+              if (p2 == (size_t)p1) continue;
+              if (movedStamp[p2] == mStamp && p2 < (size_t)p1) continue;
+              const uint8_t oldH = origIntraHit[p1Row + p2];
+              if (oldH != 0xFF) { dc -= 2; dq -= 2 * (int64_t)oldH; }
+              if (v1) {
+                const double dt = origDt[s1Row + srcPos[p2]];
+                if (dt >= 0.0) {
+                  dc += 2;
+                  const double d = std::fabs(dt - predDp[p1Row + p2]);
+                  dq += 2 * (int64_t)((d < 0.5) + (d < 1.0) + (d < 2.0) + (d < 4.0));
+                }
+              }
+            }
           }
-          if (s1 == (uint32_t)p1) {
-            altAcc.q += curExtAcc[p1].q;
-            altAcc.c += curExtAcc[p1].c;
-          } else {
-            const size_t eb = extOff[s1], ee = extOff[(size_t)s1 + 1];
-            if (eb < ee) {
-              const uint32_t q = idx[p1];
-              detail::scorePointVsExt(xpCompX[q], xpCompY[q], xpCompZ[q], extXpX.data(), extXpY.data(), extXpZ.data(),
-                                      extDt.data(), extHi2.data(), extLo2.data(), eb, ee, altAcc);
+          altAcc.q = (uint64_t)((int64_t)curIntraAcc.q + dq);
+          altAcc.c = (uint64_t)((int64_t)curIntraAcc.c + dc);
+          for (size_t p1 = 0; p1 < K; ++p1) {
+            const uint32_t s1 = srcPos[p1];
+            if (!origValid[s1]) continue;
+            if (s1 == (uint32_t)p1) {
+              altAcc.q += curExtAcc[p1].q;
+              altAcc.c += curExtAcc[p1].c;
+            } else {
+              const size_t mIdx = p1 * K + (size_t)s1;
+              if (extMemoStamp[mIdx] != memoStamp) {
+                detail::LddtAcc acc{0, 0};
+                const size_t eb = extOff[s1], ee = extOff[(size_t)s1 + 1];
+                if (eb < ee) {
+                  const uint32_t q = idx[p1];
+                  detail::scorePointVsExt(xpCompX[q], xpCompY[q], xpCompZ[q], extXpX.data(), extXpY.data(), extXpZ.data(),
+                                          extDt.data(), extHi2.data(), extLo2.data(), eb, ee, acc);
+                }
+                extMemo[mIdx] = acc;
+                extMemoStamp[mIdx] = memoStamp;
+              }
+              altAcc.q += extMemo[mIdx].q;
+              altAcc.c += extMemo[mIdx].c;
+            }
+          }
+        } else {
+          for (size_t p1 = 0; p1 < K; ++p1) {
+            const uint32_t s1 = srcPos[p1];
+            if (!origValid[s1]) continue;
+            const size_t rowBase = (size_t)s1 * K;
+            const size_t dpBase = p1 * K;
+            for (size_t p2 = p1 + 1; p2 < K; ++p2) {
+              const double dt = origDt[rowBase + srcPos[p2]];
+              if (dt < 0.0) continue;
+              altAcc.c += 2;
+              const double d = std::fabs(dt - predDp[dpBase + p2]);
+              altAcc.q += 2 * (uint64_t)((d < 0.5) + (d < 1.0) + (d < 2.0) + (d < 4.0));
+            }
+            if (s1 == (uint32_t)p1) {
+              altAcc.q += curExtAcc[p1].q;
+              altAcc.c += curExtAcc[p1].c;
+            } else if (useMemo) {
+              const size_t mIdx = p1 * K + (size_t)s1;
+              if (extMemoStamp[mIdx] != memoStamp) {
+                detail::LddtAcc acc{0, 0};
+                const size_t eb = extOff[s1], ee = extOff[(size_t)s1 + 1];
+                if (eb < ee) {
+                  const uint32_t q = idx[p1];
+                  detail::scorePointVsExt(xpCompX[q], xpCompY[q], xpCompZ[q], extXpX.data(), extXpY.data(), extXpZ.data(),
+                                          extDt.data(), extHi2.data(), extLo2.data(), eb, ee, acc);
+                }
+                extMemo[mIdx] = acc;
+                extMemoStamp[mIdx] = memoStamp;
+              }
+              altAcc.q += extMemo[mIdx].q;
+              altAcc.c += extMemo[mIdx].c;
+            } else {
+              const size_t eb = extOff[s1], ee = extOff[(size_t)s1 + 1];
+              if (eb < ee) {
+                const uint32_t q = idx[p1];
+                detail::scorePointVsExt(xpCompX[q], xpCompY[q], xpCompZ[q], extXpX.data(), extXpY.data(), extXpZ.data(),
+                                        extDt.data(), extHi2.data(), extLo2.data(), eb, ee, altAcc);
+              }
             }
           }
         }

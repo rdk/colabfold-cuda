@@ -195,6 +195,113 @@ class TestSteerProbeBounds(unittest.TestCase):
             self.assertNotIn("AddressSanitizer", res_toy.stderr)
             self.assertNotIn("runtime error:", res_toy.stderr)
 
+    def test_rejects_non_integer_and_overflow_host_ints_without_ub(self):
+        with TemporaryDirectory() as tmp:
+            bad_fields = [
+                ("null_pad", {"atom_pad_mask": [None, 1]}),
+                ("huge_chain", {"atom_chain_id": [1e20, 0]}),
+                ("frac_chain", {"atom_chain_id": [0.5, 0]}),
+                ("null_inter_key", {"interchain_bonded_pair_key": [None]}),
+                ("huge_inter_key", {"interchain_bonded_pair_key": [1e20]}),
+                ("frac_poly_key", {"polymer_bonded_pair_key": [1.25]}),
+            ]
+            for name, patch in bad_fields:
+                topo = minimal_topology()
+                topo["steer"]["host"].update(patch)
+                p = Path(tmp) / f"{name}.json"
+                p.write_text(json.dumps(topo), encoding="utf-8")
+                res = self.run_probe("potentials", str(p))
+                self.assertEqual(res.returncode, 1, f"{name}: rc={res.returncode} stderr={res.stderr}")
+                self.assertIn("finite integer", res.stderr)
+                self.assertNotIn("runtime error:", res.stderr)
+                self.assertNotIn("AddressSanitizer", res.stderr)
+
+    def test_rejects_short_host_arrays_and_short_uniform(self):
+        with TemporaryDirectory() as tmp:
+            short_cases = [
+                ("short_chain", {"atom_chain_id": [0]}),
+                ("short_radius", {"atom_vdw_radius": [1.7]}),
+                ("short_inter_mask", {"interchain_steric_atom_mask": [1]}),
+                ("short_poly_mask", {"polymer_steric_atom_mask": [1]}),
+                ("short_bond_lower", {"bond_lower.8": []}),
+                ("short_bond_upper", {"bond_upper.8": []}),
+                ("short_rb_bond", {
+                    "rdkit_bounds_index": [[0], [1]],
+                    "rdkit_bounds_bond_mask": [],
+                    "rdkit_bounds_angle_mask": [0],
+                    "rdkit_upper_bounds": [2.0],
+                    "rdkit_lower_bounds": [1.0],
+                }),
+                ("short_rb_upper", {
+                    "rdkit_bounds_index": [[0], [1]],
+                    "rdkit_bounds_bond_mask": [1],
+                    "rdkit_bounds_angle_mask": [0],
+                    "rdkit_upper_bounds": [],
+                    "rdkit_lower_bounds": [1.0],
+                }),
+                ("short_chiral_ori", {
+                    "chiral_atom_index": [[0], [1], [0], [1]],
+                    "chiral_atom_orientations": [],
+                }),
+                ("short_stereo_ori", {
+                    "stereo_bond_index": [[0], [1], [0], [1]],
+                    "stereo_bond_orientations": [],
+                }),
+                ("oob_bond_index", {"bond_index": [[0], [999]]}),
+                ("neg_bond_index", {"bond_index": [[-1], [1]]}),
+                ("oob_chiral_index", {
+                    "chiral_atom_index": [[0], [1], [0], [5]],
+                    "chiral_atom_orientations": [1],
+                }),
+            ]
+            for name, patch in short_cases:
+                topo = minimal_topology()
+                topo["steer"]["host"].update(patch)
+                p = Path(tmp) / f"{name}.json"
+                p.write_text(json.dumps(topo), encoding="utf-8")
+                res = self.run_probe("potentials", str(p))
+                self.assertEqual(res.returncode, 1, f"{name}: rc={res.returncode} stderr={res.stderr}")
+                self.assertNotIn("AddressSanitizer", res.stderr)
+                self.assertNotIn("runtime error:", res.stderr)
+
+            topo_p = Path(tmp) / "topo.json"
+            topo_p.write_text(json.dumps(minimal_topology()), encoding="utf-8")
+            samp = minimal_sample_dump()
+            samp["draws"]["uniform"] = [[], []]
+            samp_p = Path(tmp) / "short_uniform.json"
+            samp_p.write_text(json.dumps(samp), encoding="utf-8")
+            res = self.run_probe("sample", str(samp_p), str(topo_p))
+            self.assertEqual(res.returncode, 1, f"short_uniform: rc={res.returncode} stderr={res.stderr}")
+            self.assertIn("shorter than groups", res.stderr)
+            self.assertNotIn("AddressSanitizer", res.stderr)
+
+    def test_json_output_escapes_control_chars_and_serializes_nonfinite_as_null(self):
+        with TemporaryDirectory() as tmp:
+            # 1. Invalid YAML echoing control characters (\t / \x01) in error message must produce valid JSON.
+            bad_yaml = Path(tmp) / "bad_ctrl.yaml"
+            bad_yaml.write_text("potentials:\n  - type: \"Bad\tKind\x01Name\"\n", encoding="utf-8")
+            res = self.run_probe("specs", str(bad_yaml))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            parsed = json.loads(res.stdout)
+            self.assertIn("error", parsed)
+
+            # 2. Potentials producing Inf (overflowing distance) must produce strict RFC-8259 JSON (null, not bare inf).
+            topo = minimal_topology()
+            topo["coords"] = [[0.0, 0.0, 0.0, 1e308, 1e308, 1e308]]
+            topo["note"] = 'literal "NaN" and Infinity and -Infinity inside string'
+            p = Path(tmp) / "inf_coords.json"
+            p.write_text(json.dumps(topo), encoding="utf-8")
+            res_pot = self.run_probe("potentials", str(p))
+            self.assertEqual(res_pot.returncode, 0, res_pot.stderr)
+
+            def reject_constant(val):
+                raise ValueError(f"Non-standard JSON constant: {val}")
+
+            parsed_pot = json.loads(res_pot.stdout, parse_constant=reject_constant)
+            self.assertEqual(len(parsed_pot["times"]), 1)
+            self.assertNotIn("AddressSanitizer", res_pot.stderr)
+            self.assertNotIn("runtime error:", res_pot.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

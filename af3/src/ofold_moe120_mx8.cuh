@@ -1223,6 +1223,8 @@ combine80Mx8K(float* __restrict__ out, const uint8_t* __restrict__ Yq, const uin
   }
 }
 
+// Both sm_120 targets report binaryVersion 120. Only the device pass
+// with the MXFP8 instructions sets the probe's 32-thread launch bound.
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) && OFOLD_MOE120_PTX_OK
 __global__ void __launch_bounds__(32) moe120Sm120aProbeK() {}
 #else
@@ -1231,12 +1233,11 @@ __global__ void moe120Sm120aProbeK() {}
 
 inline bool probeSm120aBuild() {
   cudaFuncAttributes pa{};
-  if (cudaFuncGetAttributes(&pa, moe120Sm120aProbeK) != cudaSuccess ||
-      pa.maxThreadsPerBlock != 32 || pa.ptxVersion < 120 || pa.binaryVersion < 120) {
+  if (cudaFuncGetAttributes(&pa, moe120Sm120aProbeK) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
-  return true;
+  return pa.maxThreadsPerBlock == 32 && pa.ptxVersion >= 120 && pa.binaryVersion >= 120;
 }
 
 template <class K>
@@ -1244,7 +1245,8 @@ inline bool probeKernel120(K k, const cudaDeviceProp& pr, int minThreads, int dy
   cudaFuncAttributes a{};
   if (cudaFuncGetAttributes(&a, k) != cudaSuccess) { (void)cudaGetLastError(); return false; }
   if (a.ptxVersion < minVer || a.binaryVersion < minVer) return false;
-  if (a.maxThreadsPerBlock < minThreads) return false;
+  // Also decline individual stub kernels, including entries in the BF16-only arm.
+  if (a.numRegs <= 4 || a.maxThreadsPerBlock < minThreads) return false;
   if (a.sharedSizeBytes + (size_t)dynSmemBytes > (size_t)pr.sharedMemPerBlockOptin) return false;
   if (dynSmemBytes > 0) {
     if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, dynSmemBytes) != cudaSuccess) {

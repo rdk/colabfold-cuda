@@ -254,8 +254,14 @@ static int run(int argc, char** argv) {
     else if (!a.find("--layer=")) {
       if (!layerArg.empty() || a.size() == 8) throw std::runtime_error("give --layer once with one or more integers");
       layerArg = a.substr(8);
-    } else if (!a.find("--weights=")) bundle = a.substr(10);   // (--bundle=, its old name, rewritten by processSettings)
-    else if (!a.find("--weights-dir=")) home = a.substr(14);
+    } else if (!a.find("--weights=")) {                        // (--bundle=, its old name, rewritten by processSettings)
+      // (blank is not "absent": it would fetch and read the default checkpoint without a word)
+      if (a.size() == 10) throw std::runtime_error("--weights= names no directory");
+      bundle = a.substr(10);
+    } else if (!a.find("--weights-dir=")) {
+      if (a.size() == 14) throw std::runtime_error("--weights-dir= names no directory");
+      home = a.substr(14);
+    }
     else if (!a.find("--out=")) out = a.substr(6);
     else if (!a.find("--sae=")) {
       if (!saeDir.empty() || a.size() == 6) throw std::runtime_error("give --sae=DIR once with a snapshot directory");

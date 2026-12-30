@@ -66,26 +66,28 @@ projectK(const float* __restrict__ msa, const float* __restrict__ mask,
       continue;
     }
     if (tid < R) masks[tid] = s0 + tid < S ? __ldg(mask + (size_t)(s0 + tid) * n + tok) * scale : 0.f;
-    // Match layerNormDualK<float, half, 192> including channel order.
+    // Match layerNormDualK<float, half, 192> channel order with two-pass centered variance (NAEV95).
 #pragma unroll 1
     for (int y = warp; y < R; y += 8) {
       const bool live = s0 + y < S;
       const size_t row = (size_t)(s0 + y) * n + tok;
-      float x[6], sum = 0.f, ss = 0.f;
+      float x[6], sum = 0.f, vv = 0.f;
 #pragma unroll
       for (int k = 0; k < 6; ++k) x[k] = live ? msa[row * CM + lane + k * 32] : 0.f;
 #pragma unroll
-      for (int k = 0; k < 6; ++k) { sum += x[k]; ss += x[k] * x[k]; }
+      for (int k = 0; k < 6; ++k) sum += x[k];
 #pragma unroll
-      for (int d = 16; d; d >>= 1) {
-        sum += __shfl_xor_sync(~0u, sum, d);
-        ss += __shfl_xor_sync(~0u, ss, d);
-      }
-      const float mean = sum / CM, inv = rsqrtf(fmaxf(ss / CM - mean * mean, 0.f) + 1e-5f);
+      for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(~0u, sum, d);
+      const float mean = __fdiv_rn(sum, (float)CM);
+#pragma unroll
+      for (int k = 0; k < 6; ++k) { x[k] -= mean; vv += x[k] * x[k]; }
+#pragma unroll
+      for (int d = 16; d; d >>= 1) vv += __shfl_xor_sync(~0u, vv, d);
+      const float inv = rsqrtf(__fdiv_rn(vv, (float)CM) + 1e-5f);
 #pragma unroll
       for (int k = 0; k < 6; ++k) {
         const int c = lane + 32 * k;
-        const float z = (x[k] - mean) * inv;
+        const float z = x[k] * inv;
         reinterpret_cast<half*>(opm + y * A)[c] = fromF<half>(live ? z * __ldg(s0w + c) + __ldg(b0w + c) : 0.f);
         reinterpret_cast<half*>(att + y * A)[c] = fromF<half>(live ? z * __ldg(s1w + c) + __ldg(b1w + c) : 0.f);
       }
