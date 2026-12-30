@@ -1,6 +1,9 @@
 // OmmLangevinMiddleIntegrator (OmmIntegrator.h): included by OmmForce.cu, one library.
 #include "OmmIntegrator.h"
 #include "../src/integrate.cuh"
+#if LF_OMM_LEAN_STEP
+#include <algorithm>
+#endif
 #include "openmm/cuda/CudaQueue.h"
 #include "openmm/OpenMMException.h"
 #include "openmm/CMMotionRemover.h"
@@ -2367,9 +2370,15 @@ extern "C" __global__ void __launch_bounds__(128) ommPairFusedE(OMM_FUSED_ARGS) 
             for (int ph = nh ? 1 : 0; ph <= (nh ? 2 : 0); ph++) {
                 if (nat.nU) {
                     if (dblE) { if (ph == 0) omm::stepUnitsD<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa); else if (ph == 1) omm::stepUnitsKickD<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa); else omm::stepUnitsRestD<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa); }
+#if LF_OMM_LEAN_STEP
+                    else if (ph == 0) omm::stepUnitsLean<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa);
+                    else if (ph == 1) omm::stepUnitsKickLean<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa);
+                    else omm::stepUnitsRestLean<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa);
+#else
                     else if (ph == 0) omm::stepUnits<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa);
                     else if (ph == 1) omm::stepUnitsKick<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa);
                     else omm::stepUnitsRest<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa);
+#endif
                 }
                 // (the kernel the context's precision set up - its shared memory's size is that instantiation's attribute; the loop's arrays either way)
                 if (big.ncomp && dc()) ommBigStep<double4><<<big.ncomp, OMM_BIGT, bigShared, gs>>>(big, nullptr, nullptr, nullptr, nullptr, nullptr, 0, stepCount, -1, nullptr, nullptr, 0, nullptr, ph, sa.nhScale, keBins, sa);
@@ -2800,7 +2809,16 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
               hU.push_back(omm::Unit{}); omm::Unit& U_ = hU.back(); S.na = C.na; S.nc = C.nc; S.water = C.water; S.dOH = C.dOH; S.dHH = C.dHH;
               std::vector<double> key = {(double)C.na, (double)C.nc, (double)C.water, C.dOH, C.dHH};
               for (int k = 0; k < 3; k++) { S.d2[k] = k < C.nc ? C.d2[k] : 0.f; key.push_back(S.d2[k]); }
-              for (int t = 0; t < 4; t++) { S.w[t] = t < C.na ? wv[C.atom[t]] : 0; key.push_back(S.w[t]); U_.atom[t] = C.atom[t < C.na ? t : 0]; }
+              for (int t = 0; t < 4; t++) { S.w[t] = t < C.na ? wv[C.atom[t]] : 0;
+#if LF_OMM_LEAN_STEP
+                S.m[t] = S.w[t] != 0.0 ? 1.0 / S.w[t] : 0.0;
+                S.wf[t] = (float)S.w[t];
+#endif
+                key.push_back(S.w[t]); U_.atom[t] = C.atom[t < C.na ? t : 0]; }
+#if LF_OMM_LEAN_STEP
+              S.dOH2f = (float)(S.dOH * S.dOH);
+              S.dHH2f = (float)(S.dHH * S.dHH);
+#endif
               auto it = seen.find(key); if (it == seen.end()) { it = seen.emplace(key, (int)hS.size()).first; hS.push_back(S); }
               U_.shape = it->second;
           }
@@ -2809,6 +2827,15 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
           if (nat.nLocal) { CK(cudaMalloc(&nat.dLocal, hLocal.size() * sizeof(OmmLocalSite))); CK(cudaMemcpy(nat.dLocal, hLocal.data(), hLocal.size() * sizeof(OmmLocalSite), cudaMemcpyHostToDevice)); }
           if (nat.nSites) { CK(cudaMalloc(&nat.dSites, hSites.size() * sizeof(OmmSite))); CK(cudaMemcpy(nat.dSites, hSites.data(), hSites.size() * sizeof(OmmSite), cudaMemcpyHostToDevice)); }
           nat.invM = cmFreq && total > 0 ? 1 / total : 0;   // (no CMMotionRemover: no removal)
+#if LF_OMM_LEAN_STEP
+          auto unitKey = [&](const omm::Unit& u) {
+              const omm::UnitShape& sh = hS[u.shape];
+              return sh.water ? 0 : (sh.nc == 3 ? 1 : (sh.nc == 2 ? 2 : (sh.nc == 1 ? 3 : 4)));
+          };
+          std::stable_sort(hU.begin(), hU.end(), [&](const omm::Unit& a, const omm::Unit& b) {
+              return unitKey(a) < unitKey(b);
+          });
+#endif
           CK(cudaMalloc(&nat.dU, hU.size() * sizeof(omm::Unit))); CK(cudaMemcpy(nat.dU, hU.data(), hU.size() * sizeof(omm::Unit), cudaMemcpyHostToDevice));
           CK(cudaMalloc(&nat.dShape, hS.size() * sizeof(omm::UnitShape))); CK(cudaMemcpy(nat.dShape, hS.data(), hS.size() * sizeof(omm::UnitShape), cudaMemcpyHostToDevice));
           CK(cudaMalloc(&nat.x, n * sizeof(double3))); CK(cudaMalloc(&nat.v, n * sizeof(double3))); CK(cudaMalloc(&nat.f, n * sizeof(float4)));

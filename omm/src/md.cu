@@ -17,6 +17,9 @@
 #include "nonbonded.cuh"
 #include "bonded.cuh"
 #include "integrate.cuh"
+#if LF_OMM_LEAN_STEP
+#include <algorithm>
+#endif
 #include "omm_safety.h"
 #include <chrono>
 #include <cstring>
@@ -32,11 +35,18 @@ static int run(int argc, char** argv) {
     bool autoSkin = true, autoCap = true;   // chosen by timing unless given: the skins (--skin, --skin-h), the overflow cap (--overflow)
     int ovCap = 0;
     long long steps = 10000; int K = 50, report = 1000; double dt = 0.002, T = 300, gamma = 1.0, tol = 1e-5; unsigned seed = 1; bool check = false;
+#if LF_OMM_LEAN_STEP
+    bool useLean = false;
+#endif
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i], v;
         if (a == "--help" || a == "-h") { printf("usage: omm-md --system=<file.ommsys> [--steps=10000] [--dt=0.002] [--temperature=300] [--friction=1] [--seed=1]\n"
                "              [--report=1000] [--graph=50] [--tolerance=1e-5] [--check]\n"
-               "  (advanced: --skin= --skin-h= --overflow= --c= --P= --c1= --col= --nf= --rc-coul= --sorted; see omm/README.md)\n"); return 0; }
+               "  (advanced: --skin= --skin-h= --overflow= --c= --P= --c1= --col= --nf= --rc-coul= --sorted"
+#if LF_OMM_LEAN_STEP
+               " --step=double|lean"
+#endif
+               "; see omm/README.md)\n"); return 0; }
         if (matchFlag(a, "--system=", v)) { if (v.empty()) { fprintf(stderr, "Error: omm-md: --system requires a path (--help)\n"); return 1; } sys_path = v; }
         else if (matchFlag(a, "--steps=", v)) { if (!parseLL("omm-md", "--steps", v, 0, steps)) return 1; }
         else if (matchFlag(a, "--dt=", v)) { if (!parseDouble("omm-md", "--dt", v, 0.0, true, dt)) return 1; }
@@ -57,6 +67,13 @@ static int run(int argc, char** argv) {
         else if (matchFlag(a, "--nf=", v)) { if (!parseInt("omm-md", "--nf", v, 0, INT_MAX, prm.nf)) return 1; }
         else if (matchFlag(a, "--rc-coul=", v)) { if (!parseDouble("omm-md", "--rc-coul", v, 0.0, false, prm.rcCoul)) return 1; }
         else if (a == "--sorted") prm.sorted = true;
+#if LF_OMM_LEAN_STEP
+        else if (matchFlag(a, "--step=", v)) {
+            if (v == "lean") useLean = true;
+            else if (v == "double") useLean = false;
+            else { fprintf(stderr, "Error: invalid --step=%s (expected double|lean)\n", v.c_str()); return 1; }
+        }
+#endif
         else { fprintf(stderr, "Error: unknown argument %s (--help)\n", a.c_str()); return 1; }
     }
     if (prm.sorted) { autoSkin = autoCap = false; ovCap = 0; }   // (no list: no skins, no overflow atoms)
@@ -120,9 +137,29 @@ static int run(int argc, char** argv) {
       for (int u = 0; u < nU; u++) { const Cluster& C = hu[u]; UnitShape S{}; S.na = C.na; S.nc = C.nc; S.water = C.water; S.dOH = C.dOH; S.dHH = C.dHH;
         std::vector<double> key = {(double)C.na, (double)C.nc, (double)C.water, C.dOH, C.dHH};
         for (int k = 0; k < 3; k++) { S.d2[k] = k < C.nc ? C.d2[k] : 0.f; key.push_back(S.d2[k]); }
-        for (int a = 0; a < 4; a++) { S.w[a] = a < C.na && hs.mass[C.atom[a]] > 0 ? 1 / hs.mass[C.atom[a]] : 0; key.push_back(S.w[a]); hUnit[u].atom[a] = C.atom[a < C.na ? a : 0]; }
+        for (int a = 0; a < 4; a++) { S.w[a] = a < C.na && hs.mass[C.atom[a]] > 0 ? 1 / hs.mass[C.atom[a]] : 0;
+#if LF_OMM_LEAN_STEP
+          S.m[a] = S.w[a] != 0.0 ? 1.0 / S.w[a] : 0.0;
+          S.wf[a] = (float)S.w[a];
+#endif
+          key.push_back(S.w[a]); hUnit[u].atom[a] = C.atom[a < C.na ? a : 0]; }
+#if LF_OMM_LEAN_STEP
+        S.dOH2f = (float)(S.dOH * S.dOH);
+        S.dHH2f = (float)(S.dHH * S.dHH);
+#endif
         auto it = seen.find(key); if (it == seen.end()) { it = seen.emplace(key, (int)hShape.size()).first; hShape.push_back(S); }
         hUnit[u].shape = it->second; } }
+#if LF_OMM_LEAN_STEP
+    if (useLean) {
+        auto unitKey = [&](const Unit& u) {
+            const UnitShape& sh = hShape[u.shape];
+            return sh.water ? 0 : (sh.nc == 3 ? 1 : (sh.nc == 2 ? 2 : (sh.nc == 1 ? 3 : 4)));
+        };
+        std::stable_sort(hUnit.begin(), hUnit.end(), [&](const Unit& a, const Unit& b) {
+            return unitKey(a) < unitKey(b);
+        });
+    }
+#endif
     Unit* dU; CK(cudaMalloc(&dU, nU * sizeof(Unit))); CK(cudaMemcpy(dU, hUnit.data(), nU * sizeof(Unit), cudaMemcpyHostToDevice));
     UnitShape* dShape; CK(cudaMalloc(&dShape, hShape.size() * sizeof(UnitShape))); CK(cudaMemcpy(dShape, hShape.data(), hShape.size() * sizeof(UnitShape), cudaMemcpyHostToDevice));
     Cluster* dC; CK(cudaMalloc(&dC, std::max(1, nCl) * sizeof(Cluster))); CK(cudaMemcpy(dC, hc.data(), nCl * sizeof(Cluster), cudaMemcpyHostToDevice));
@@ -233,6 +270,10 @@ static int run(int argc, char** argv) {
         StepArgs sa{nU, dU, dShape, x, v, f, nb.fslot, nb.inv, posq, nb.sorted ? nullptr : nb.ref, (float)(0.25 * prm.skin * prm.skin), mine, Pprev, Pnext, totalMass > 0.0 ? 1.0 / totalMass : 0.0, step,
                     nb.sortRef, nb.driftBits, nb.ovCap};
         sa.blown = nb.blown; { const double w = std::min({nb.width(0), nb.width(1), nb.width(2)}); sa.far2 = (float)(0.25 * w * w); }
+#if LF_OMM_LEAN_STEP
+        if (useLean) stepUnitsLean<<<(nU + 31) / 32, 32, 0, st>>>(sa);
+        else
+#endif
         stepUnits<<<(nU + 31) / 32, 32, 0, st>>>(sa);
     }
     CK(cudaStreamEndCapture(st, &g)); CK(cudaGraphInstantiate(&ge, g, 0)); CK(cudaGraphDestroy(g));
