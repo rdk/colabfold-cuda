@@ -69,7 +69,7 @@ __device__ __forceinline__ uint32_t packE4m3x4(float a, float b, float c, float 
   return (uint32_t)(*reinterpret_cast<const uint16_t*>(&p0)) |
          ((uint32_t)(*reinterpret_cast<const uint16_t*>(&p1)) << 16);
 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && OFOLD_MOE120_PTX_OK
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) && OFOLD_MOE120_PTX_OK
 __device__ __forceinline__ void mmaMx8_1x(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1,
                                           uint32_t sfa, uint32_t sfb) {
   asm volatile(
@@ -403,7 +403,7 @@ groupedUp120Mx8K(const uint8_t* __restrict__ A, const uint8_t* __restrict__ ASc,
                  long long wStride, long long wsStride,
                  int N, int C, const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
                  size_t sharedP, uint8_t* __restrict__ Hb, uint8_t* __restrict__ HbSc) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && OFOLD_MOE120_PTX_OK
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) && OFOLD_MOE120_PTX_OK
   constexpr int NTHR = ((BM == 128 && BN == 64) || (BM == 64 && BN == 128)) ? 256 : 128;
   constexpr int WM_WARPS = (BM == 128) ? 4 : 2;
   constexpr int WN_WARPS = (NTHR / 32) / WM_WARPS;
@@ -604,7 +604,7 @@ groupedDown120Mx8K(const uint8_t* __restrict__ Hb, const uint8_t* __restrict__ H
                    long long wStride, long long wsStride, int N, int K,
                    const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
                    size_t sharedP, void* __restrict__ out) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && OFOLD_MOE120_PTX_OK
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) && OFOLD_MOE120_PTX_OK
   constexpr int NTHR = (BM == 128) ? 256 : 128;
   constexpr int WM_WARPS = (BM == 128) ? 4 : 2;
   constexpr int WN_WARPS = (NTHR / 32) / WM_WARPS;
@@ -930,12 +930,28 @@ combine80Bf16K(float* __restrict__ out, const __nv_bfloat16* __restrict__ Y,
   }
 }
 
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) && OFOLD_MOE120_PTX_OK
+__global__ void __launch_bounds__(32) moe120Sm120aProbeK() {}
+#else
+__global__ void moe120Sm120aProbeK() {}
+#endif
+
+inline bool probeSm120aBuild() {
+  cudaFuncAttributes pa{};
+  if (cudaFuncGetAttributes(&pa, moe120Sm120aProbeK) != cudaSuccess ||
+      pa.maxThreadsPerBlock != 32 || pa.ptxVersion < 120 || pa.binaryVersion < 120) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  return true;
+}
+
 template <class K>
 inline bool probeKernel120(K k, const cudaDeviceProp& pr, int minThreads, int dynSmemBytes, int minVer) {
   cudaFuncAttributes a{};
   if (cudaFuncGetAttributes(&a, k) != cudaSuccess) { (void)cudaGetLastError(); return false; }
   if (a.ptxVersion < minVer || a.binaryVersion < minVer) return false;
-  if (a.numRegs <= 4 || a.maxThreadsPerBlock < minThreads) return false;
+  if (a.maxThreadsPerBlock < minThreads) return false;
   if (a.sharedSizeBytes + (size_t)dynSmemBytes > (size_t)pr.sharedMemPerBlockOptin) return false;
   if (dynSmemBytes > 0) {
     if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, dynSmemBytes) != cudaSuccess) {
@@ -989,6 +1005,7 @@ struct State {
     // Verify loaded cubin/PTX capabilities and configure dynamic shared memory outside capture.
 #if LF_OFOLD_MOE120_MX8_USE_MX8
     const bool ok =
+        probeSm120aBuild() &&
         probeKernel120(quantRowHalfPlainVec8ToMx8K, pr, 256, 0, 80) &&
         probeKernel120(routeAndPrep120Mx8K<16>, pr, 128, 0, 80) &&
         probeKernel120(routeAndPrep120Mx8K<32>, pr, 128, 0, 80) &&
