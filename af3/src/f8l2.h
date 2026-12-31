@@ -15,7 +15,10 @@
 #define LF_FLASH8_L2_SM12 1
 #endif
 #ifndef LF_F8L2_HOIST_SM12
-#define LF_F8L2_HOIST_SM12 0         // 1: hoisted cp.async, peeled last tile, 0-spill epilogue recompute; 0: stock f8l2 SASS
+#define LF_F8L2_HOIST_SM12 1         // 1: hoisted cp.async, peeled last tile, epilogue recompute (CUDA 13.0 sm_120a: STACK:8 on <false,true>; 12.8 -O1 -use_fast_math: STACK:8/16; falls back under LF_SM12_MX8_UNIT_MMA=1 at f8l2_tu.cu:98); 0: stock f8l2 SASS
+#endif
+#if LF_F8L2_HOIST_SM12 != 0 && LF_F8L2_HOIST_SM12 != 1
+#error "LF_F8L2_HOIST_SM12 must be 0 or 1"
 #endif
 #if LF_FLASH8_L2_SM12
 #include <cstddef>
