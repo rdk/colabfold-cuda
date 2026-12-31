@@ -132,10 +132,101 @@ inline bool prepareSeerWide(int n, int pairHeads, int msaHeads) {
   // MetaWide::ready already consumed prepare. Preserve the job metadata.
   m.bMax = b;
   m.sp = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(b) + scores);
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+  if (!m.capBuf) {
+    seer::Zg2CapRec* cb = nullptr;
+    uint32_t* cc = nullptr;
+    if (lfMalloc(&cb, (size_t)seer::ZG2_CAP_MAX * sizeof(seer::Zg2CapRec)) == cudaSuccess &&
+        lfMalloc(&cc, sizeof(uint32_t)) == cudaSuccess && cb && cc) {
+      CK(cudaMemsetAsync(cc, 0, sizeof(uint32_t), STREAM));
+      m.capBuf = cb;
+      m.capCnt = cc;
+    } else {
+      if (cb) (void)lfFree(cb);
+      if (cc) (void)lfFree(cc);
+      (void)cudaGetLastError();
+    }
+  }
+#endif
   return true;
 }
 inline void releaseSeerWide() {
   auto& m = seer::metaWide();
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+  static LF_TLS uint32_t zg2FoldSeq = 0u;
+  if (m.capBuf && m.capCnt) {
+    const uint32_t foldSeq = zg2FoldSeq++;
+    uint32_t totalSeen = 0u;
+    CK(cudaMemcpyAsync(&totalSeen, m.capCnt, sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaStreamSynchronize(STREAM));
+    const uint32_t emitN = totalSeen < seer::ZG2_CAP_MAX ? totalSeen : seer::ZG2_CAP_MAX;
+    if (emitN > 0u) {
+      auto* host = static_cast<seer::Zg2CapRec*>(
+          std::malloc((size_t)emitN * sizeof(seer::Zg2CapRec)));
+      if (host) {
+        CK(cudaMemcpyAsync(host, m.capBuf, (size_t)emitN * sizeof(seer::Zg2CapRec), cudaMemcpyDeviceToHost, STREAM));
+        CK(cudaStreamSynchronize(STREAM));
+        auto zg2Fin = [](float v) -> double { return (v == v && v > -3.4e38f && v < 3.4e38f) ? (double)v : 0.0; };
+        uint32_t jointCnt = 0u, fallbackCnt = 0u;
+        const char* outPath = "zg2_hopper_capture.jsonl";
+        if (FILE* f = fopen(outPath, "a")) {
+          for (uint32_t i = 0; i < emitN; ++i) {
+            const auto& r = host[i];
+            const int nTiles = r.tiles < 0 ? 0 : (r.tiles > 64 ? 64 : (int)r.tiles);
+            if (r.selector_id == 1u) ++jointCnt; else ++fallbackCnt;
+            fprintf(f, "{\"fold_seq\":%u,\"selector\":\"%s\",\"selector_id\":%u,\"wide_mask\":%u,\"min_n\":%d,"
+                       "\"peak_mode\":%u,\"chains_flag\":%u,\"F\":%d,\"T\":%d,\"min_k\":%d,\"max_k\":%d,\"top_k\":%u,"
+                       "\"msa\":%u,\"dir\":%u,\"slot_kind\":%u,\"width\":%u,\"pass\":%d,\"block\":%d,\"head\":%d,"
+                       "\"tiles\":%d,\"rg_or_line\":%d,\"i_tile\":%d,\"q_tile\":%d,"
+                       "\"chain_floor\":\"0x%llx\",\"pin_tail_bit\":\"0x%llx\",\"f_mask\":\"0x%llx\","
+                       "\"m_pre\":\"0x%llx\",\"m_post\":\"0x%llx\",\"b_pre\":%u,\"b_post\":%u,\"wf_count\":%u,"
+                       "\"wide_floor_masks\":[",
+                    foldSeq,
+                    r.selector_id == 1u ? "seerWideJointMaskK" : "seerWideMaskK",
+                    (unsigned)r.selector_id, (unsigned)r.wide_mask, (int)LF_FL8_SEER_WIDE_MIN_N,
+                    (unsigned)r.peak_mode, (unsigned)r.chains_flag,
+                    (int)LF_FL8_SEER_WIDE_JOINT_F, (int)LF_FL8_SEER_WIDE_JOINT_T,
+                    (int)LF_FL_SEER_WIDE_JOINT_MIN_K, (int)LF_FL8_SEER_WIDE_JOINT_MAX_K, r.top_k,
+                    (unsigned)r.msa_flag, (unsigned)r.dir, (unsigned)r.slot_kind, (unsigned)r.width,
+                    (int)r.pass, (int)r.block, (int)r.head, nTiles, (int)r.rg_or_line, (int)r.i_tile, (int)r.q_tile,
+                    (unsigned long long)r.chain_floor, (unsigned long long)r.pin_tail_bit, (unsigned long long)r.f_mask,
+                    (unsigned long long)r.m_pre, (unsigned long long)r.m_post, r.b_pre, r.b_post, r.wf_count);
+#if LF_FL8_SEER_WIDE_CHAINS
+            for (int c = 0; c < m.floor.count; ++c)
+              fprintf(f, "%s\"0x%llx\"", c ? "," : "", (unsigned long long)m.floor.mask[c]);
+#endif
+            fprintf(f, "],\"e_j\":[");
+            for (int k = 0; k < nTiles; ++k) fprintf(f, "%s%.9g", k ? "," : "", zg2Fin(r.e_j[k]));
+            fprintf(f, "],\"e_i\":[");
+            for (int k = 0; k < nTiles; ++k) fprintf(f, "%s%.9g", k ? "," : "", zg2Fin(r.e_i[k]));
+            fprintf(f, "]}\n");
+          }
+          fclose(f);
+          fprintf(stderr, "[zg2-capture] fold=%u appended %u records (total_seen=%u, joint=%u, fallback=%u, wide_mask=%u, min_n=%d, chains=%d, peak=%d, sel=%llu, cons=%llu, msa_sel=%llu, msa_cons=%llu) to %s\n",
+                  foldSeq, emitN, totalSeen, jointCnt, fallbackCnt,
+                  (unsigned)(LF_FL8_SEER_WIDE & 0xff), (int)LF_FL8_SEER_WIDE_MIN_N,
+                  (int)LF_FL8_SEER_WIDE_CHAINS, (int)LF_FL8_SEER_WIDE_PEAK,
+                  (unsigned long long)m.selCalls, (unsigned long long)m.consHits,
+                  (unsigned long long)m.msaSelCalls, (unsigned long long)m.msaConsHits, outPath);
+        } else {
+          fprintf(stderr, "[zg2-capture] failed to open %s for writing\n", outPath);
+        }
+        std::free(host);
+      } else {
+        fprintf(stderr, "[zg2-capture] host malloc failed for %u records\n", emitN);
+      }
+    } else {
+      fprintf(stderr, "[zg2-capture] fold=%u 0 records captured (wide_mask=%u, min_n=%d, sel=%llu, cons=%llu, msa_sel=%llu, msa_cons=%llu)\n",
+              foldSeq, (unsigned)(LF_FL8_SEER_WIDE & 0xff), (int)LF_FL8_SEER_WIDE_MIN_N,
+              (unsigned long long)m.selCalls, (unsigned long long)m.consHits,
+              (unsigned long long)m.msaSelCalls, (unsigned long long)m.msaConsHits);
+    }
+    CK(lfFree(m.capBuf));
+    CK(lfFree(m.capCnt));
+    m.capBuf = nullptr;
+    m.capCnt = nullptr;
+  }
+#endif
   if (m.sp) { CK(lfFree(m.bMax)); ++MEM_GEN; }
   m = {};
 }
@@ -3768,13 +3859,38 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         if (auto& wide = seer::metaWide(); wide.n) {
           p.spBuf = nullptr;
           if (sparse && qt1 <= seer::MAX_TILES16 && wide.ready(n, heads)) {
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+            cudaStreamCaptureStatus zg2CapSt = cudaStreamCaptureStatusNone;
+            const bool zg2CapOk = (cudaStreamIsCapturing(STREAM, &zg2CapSt) == cudaSuccess &&
+                                   zg2CapSt == cudaStreamCaptureStatusNone);
+            const bool zg2IsMsa = (wide.curMsa != 0) ||
+                (wide.msaHeads > 0 && wide.msaHeads != wide.heads && heads == wide.msaHeads);
+            const uint64_t zg2CallIdx = zg2IsMsa ? wide.msaSelCalls++ : wide.selCalls++;
+            const bool zg2TakeCall = zg2CapOk && wide.capBuf && wide.capCnt &&
+                (zg2IsMsa ? ((zg2CallIdx & 3ull) < 2ull) : ((zg2CallIdx & 15ull) < 2ull));
+#endif
             seer::launchWideSelectorTU(p.gate8, GATE_OUT.kvPack, bias, n, stride, heads, LF_FL8_SEER_WIDE_K,
 #if LF_FL8_SEER_WIDE_CHAINS
                                        wide.floor,
 #else
                                        seer::FL16_CHAIN_FLOOR_MASK,
 #endif
-                                       wide.bMax, wide.sp, STREAM);
+                                       wide.bMax, wide.sp, STREAM
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+                                       , zg2TakeCall ? wide.capBuf : nullptr,
+                                       zg2TakeCall ? wide.capCnt : nullptr,
+                                       seer::Zg2CapCtx{
+                                           (int16_t)wide.curPass, (int16_t)wide.curBlock,
+                                           wide.curDir,
+                                           (uint8_t)zg2IsMsa,
+#if LF_FL8_SEER_WIDE_CHAINS
+                                           (uint32_t)wide.floor.count
+#else
+                                           0u
+#endif
+                                       }
+#endif
+                                       );
             p.spBuf = wide.sp;
             p.spPrebuilt = true;
           }
@@ -3812,6 +3928,14 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
             p.spBuf = spAf2;
             p.spPrebuilt = true;
           }
+        }
+#endif
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+        if (auto& wide = seer::metaWide(); wide.n && p.spBuf == wide.sp && wide.sp) {
+          const bool zg2IsMsa = (wide.curMsa != 0) ||
+              (wide.msaHeads > 0 && wide.msaHeads != wide.heads && heads == wide.msaHeads);
+          if (zg2IsMsa) ++wide.msaConsHits;
+          else ++wide.consHits;
         }
 #endif
         if ((LF_FL_SEER_L2 & 1) && p.spBuf && n <= 1024)

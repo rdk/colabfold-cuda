@@ -1538,9 +1538,9 @@ __device__ __forceinline__ void jointPhaseB(
 }
 
 #if LF_FL_SEER_VARISO
-template <int MAX_T, bool PAIR_HF, int WIDE_PEAK = 0, bool USE_QG = false, class Floor>
+template <int MAX_T, bool PAIR_HF, int WIDE_PEAK = 0, bool USE_QG = false, class Floor = uint64_t, bool ZG2_CAP = false>
 #else
-template <int MAX_T, bool PAIR_HF, int WIDE_PEAK = 0, class Floor>
+template <int MAX_T, bool PAIR_HF, int WIDE_PEAK = 0, class Floor = uint64_t, bool ZG2_CAP = false>
 #endif
 __device__ __forceinline__ void jointPhaseC(
     int blkIdx, int h, int rows, int chunkRow0, int rg4, int nLiveHf,
@@ -1548,7 +1548,11 @@ __device__ __forceinline__ void jointPhaseC(
     float massFloor, float thr, int minKeep, int maxKeep, bool pinLast,
     int tid, int warp, int lane, bool writeChunkHeader, bool canSkipTrips, bool noPair,
     const float (*sW)[MAX_T][JointCTA<MAX_T>::cols], const uint32_t* sBad,
-    uint32_t* __restrict__ spBuf) {
+    uint32_t* __restrict__ spBuf
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+    , Zg2CapRec* capBuf = nullptr, uint32_t* capCnt = nullptr, Zg2CapCtx capCtx = {}
+#endif
+    ) {
   using Groups = fl90::JointGroups;
   const uint64_t chainFloor = fixedFloor(floor);
   const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
@@ -1648,6 +1652,61 @@ __device__ __forceinline__ void jointPhaseC(
     return m & fullM;
   };
 #endif
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+  uint64_t zg2CapPreMask = 0ull;
+  auto zg2CapEmit = [&](uint8_t slotKind, uint8_t width, int rgLine, int iTile, int qTile,
+                        uint64_t fMask, uint64_t mPre, uint64_t mPost,
+                        float ej0, float ej1, float ei0, float ei1, uint32_t topK) __attribute__((always_inline)) {
+    if constexpr (ZG2_CAP) {
+      if (!capBuf || !capCnt) { return; }
+      unsigned slotIdxCap = 0u;
+      if (lane == 0) { slotIdxCap = atomicAdd(capCnt, 1u); }
+      slotIdxCap = __shfl_sync(~0u, slotIdxCap, 0);
+      if (slotIdxCap >= ZG2_CAP_MAX) { return; }
+      Zg2CapRec* rec = capBuf + slotIdxCap;
+      if (lane < tiles) {
+        rec->e_j[lane] = ej0;
+        rec->e_i[lane] = ei0;
+      } else if (lane < 64) {
+        rec->e_j[lane] = 0.f;
+        rec->e_i[lane] = 0.f;
+      }
+      if (lane + 32 < tiles) {
+        rec->e_j[lane + 32] = (MAX_T > 32) ? ej1 : 0.f;
+        rec->e_i[lane + 32] = (MAX_T > 32) ? ei1 : 0.f;
+      } else if (lane + 32 < 64) {
+        rec->e_j[lane + 32] = 0.f;
+        rec->e_i[lane + 32] = 0.f;
+      }
+      if (lane == 0) {
+        rec->selector_id = 1u;
+        rec->wide_mask = (uint8_t)(LF_FL8_SEER_WIDE & 0xff);
+        rec->peak_mode = (uint8_t)LF_FL8_SEER_WIDE_PEAK;
+        rec->chains_flag = (uint8_t)LF_FL8_SEER_WIDE_CHAINS;
+        rec->msa_flag = capCtx.msa_flag;
+        rec->dir = capCtx.dir;
+        rec->slot_kind = slotKind;
+        rec->width = width;
+        rec->pass = capCtx.pass;
+        rec->block = capCtx.block;
+        rec->head = (int16_t)h;
+        rec->tiles = (int16_t)tiles;
+        rec->rg_or_line = rgLine;
+        rec->i_tile = (int16_t)iTile;
+        rec->q_tile = (int16_t)qTile;
+        rec->chain_floor = chainFloor;
+        rec->pin_tail_bit = pinTailBit;
+        rec->f_mask = fMask & fullM;
+        rec->m_pre = mPre & fullM;
+        rec->m_post = mPost & fullM;
+        rec->b_pre = (uint32_t)__popcll(mPre & fullM);
+        rec->b_post = (uint32_t)__popcll(mPost & fullM);
+        rec->wf_count = capCtx.wf_count;
+        rec->top_k = topK;
+      }
+    }
+  };
+#endif
   auto pickMask = [&](float p0, float p1, uint64_t fMask, bool forceDense) __attribute__((always_inline)) -> uint64_t {
     if (forceDense) { return fullM; }
     const float pSum = (MAX_T <= 32) ? jointWarpSum(p0) : jointWarpSum(p0 + p1);
@@ -1688,6 +1747,9 @@ __device__ __forceinline__ void jointPhaseC(
       if (bestV > 0.f) { kept += bestV; }
     }
     if (__popcll(m) < 3) { m = (m | 7ull) & fullM; }
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+    if constexpr (ZG2_CAP) { zg2CapPreMask = m; }
+#endif
 #if LF_FL8_SEER_WIDE_CHAINS
     if constexpr (std::is_same_v<Floor, WideFloor>) {
       // Add only to the completed mask. A mixed boundary tile does not
@@ -1813,6 +1875,21 @@ __device__ __forceinline__ void jointPhaseC(
             m &= fullM;
           }
         }
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+        if constexpr (ZG2_CAP) {
+          const int nBlks = PAIR_HF ? ((rg4 + 1) >> 1) : rg4;
+          if (!dense && blkIdx == (nBlks >> 1) && h == 0) {
+            const int iTileC = (chunkRow0 + 8 * blkIdx) >> 6;
+            float ei0 = 0.f, ei1 = 0.f;
+            for (int hfC = 0; hfC < nLiveHf; ++hfC) {
+              const int iTileHf = (chunkRow0 + (2 * blkIdx + hfC) * 4) >> 6;
+              ei0 += sW[hfC][iTileHf][lane];
+              if constexpr (MAX_T > 32) { ei1 += sW[hfC][iTileHf][lane + 32]; }
+            }
+            zg2CapEmit(2u, 2u, 2 * blkIdx, iTileC, q0, fMask, zg2CapPreMask, m, p0, p1, ei0, ei1, 0u);
+          }
+        }
+#endif
 #if LF_FL_SEER_VARISO && LF_FL_SEER_JOINT_QG
         }
 #endif
@@ -1886,6 +1963,23 @@ __device__ __forceinline__ void jointPhaseC(
         m &= fullM;
       }
     }
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+    if constexpr (ZG2_CAP) {
+      const int nBlks = PAIR_HF ? ((rg4 + 1) >> 1) : rg4;
+      const bool capBlk = (blkIdx == 0) || (blkIdx == (nBlks >> 1)) || (nBlks > 2 && blkIdx == nBlks - 1);
+      const bool capHead = (h == 0) || (heads > 1 && h == (heads >> 1));
+      const bool capSlot = (loc == 0) || (nQuads > 1 && loc == (nQuads >> 1)) ||
+                           (loc == nQuads && blkIdx == (nBlks >> 1) && h == 0);
+      if (!dense && hf == 0 && capBlk && capHead && capSlot) {
+        const int iTileC = (chunkRow0 + rg * 4) >> 6;
+        const float ei0 = sW[hf][iTileC][lane];
+        float ei1 = 0.f;
+        if constexpr (MAX_T > 32) { ei1 = sW[hf][iTileC][lane + 32]; }
+        const uint8_t sKind = (loc < nQuads) ? 0u : 1u;
+        zg2CapEmit(sKind, (uint8_t)width, rg, iTileC, q0, fMask, zg2CapPreMask, m, p0, p1, ei0, ei1, 0u);
+      }
+    }
+#endif
 #if LF_FL_SEER_VARISO && LF_FL_SEER_JOINT_QG
     }
 #endif
@@ -1915,7 +2009,11 @@ __global__ void __launch_bounds__(JointCTA<MAX_T>::threads, JointCTA<MAX_T>::min
     const uint8_t* __restrict__ q8, const uint8_t* __restrict__ kv, const float* __restrict__ bMax,
     int n, int tiles, int heads, uint32_t spDiag, const __grid_constant__ WideFloor chainFloor,
     float massFloor, float thr, int minKeep, int maxKeep, bool pinLast,
-    uint32_t* __restrict__ spBuf) {
+    uint32_t* __restrict__ spBuf
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+    , Zg2CapRec* capBuf = nullptr, uint32_t* capCnt = nullptr, Zg2CapCtx capCtx = {}
+#endif
+    ) {
 #if LF_FL90
   const int blkIdx = (int)blockIdx.x;
   const int h = (int)blockIdx.y;
@@ -1994,12 +2092,24 @@ __global__ void __launch_bounds__(JointCTA<MAX_T>::threads, JointCTA<MAX_T>::min
     __syncthreads();
   }
 
-  jointPhaseC<MAX_T, PAIR_HF, LF_FL8_SEER_WIDE_PEAK>(blkIdx, h, n, 0, rg4, nLiveHf, tiles, heads, spDiag, chainFloor,
+#if LF_FL_SEER_VARISO
+  jointPhaseC<MAX_T, PAIR_HF, LF_FL8_SEER_WIDE_PEAK, false, WideFloor, (LF_FL8_SEER_WIDE_ZG2_CAPTURE != 0)>(
+#else
+  jointPhaseC<MAX_T, PAIR_HF, LF_FL8_SEER_WIDE_PEAK, WideFloor, (LF_FL8_SEER_WIDE_ZG2_CAPTURE != 0)>(
+#endif
+                                                     blkIdx, h, n, 0, rg4, nLiveHf, tiles, heads, spDiag, chainFloor,
                                                      massFloor, thr, minKeep, maxKeep, pinLast, tid, warp, lane, false, true, false,
-                                                     sW, sBad, spBuf);
+                                                     sW, sBad, spBuf
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+                                                     , capBuf, capCnt, capCtx
+#endif
+                                                     );
 #else
   (void)q8; (void)kv; (void)bMax; (void)n; (void)tiles; (void)heads; (void)spDiag; (void)chainFloor;
   (void)massFloor; (void)thr; (void)minKeep; (void)maxKeep; (void)pinLast; (void)spBuf;
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+  (void)capBuf; (void)capCnt; (void)capCtx;
+#endif
 #endif
 }
 #endif
@@ -2013,7 +2123,11 @@ constexpr int WIDE_WARPS = 8 * WIDE_TILE_WARPS;
 // order within a channel and the block-wide nonfinite fallback.
 __global__ void __launch_bounds__(32 * WIDE_WARPS, 1) seerWideMaskK(
     const uint8_t* __restrict__ q8, const uint8_t* __restrict__ kv, const float* __restrict__ bMax,
-    int n, int tiles, int heads, int topK, uint64_t chainFloor, uint32_t* __restrict__ spBuf) {
+    int n, int tiles, int heads, int topK, uint64_t chainFloor, uint32_t* __restrict__ spBuf
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+    , Zg2CapRec* capBuf = nullptr, uint32_t* capCnt = nullptr, Zg2CapCtx capCtx = {}
+#endif
+    ) {
 #if LF_FL90
   extern __shared__ __align__(16) half wideS[];
   const int g = blockIdx.x, W = heads * 32, KP = W + 2;   // (the keys' rows a word apart in the banks: 32 lanes read 32 tiles at once)
@@ -2134,6 +2248,60 @@ __global__ void __launch_bounds__(32 * WIDE_WARPS, 1) seerWideMaskK(
 #endif
       m = (m | chainFloor) & fullM;
       if (__popcll(m) < 3) m = (m | 7ull) & fullM;
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+      const int nG = (n + 3) >> 2;
+      const bool capG = (g == 0) || (g == (nG >> 1)) || (nG > 2 && g == nG - 1);
+      const bool capH = (h == 0) || (heads > 1 && h == (heads >> 1));
+      if (capBuf && capCnt && capG && capH && (qt == 0 || qt == (tiles >> 1))) {
+        unsigned slotIdxCap = 0u;
+        if (lane == 0) slotIdxCap = atomicAdd(capCnt, 1u);
+        slotIdxCap = __shfl_sync(~0u, slotIdxCap, 0);
+        if (slotIdxCap < ZG2_CAP_MAX) {
+          const int iTileC = (4 * g) >> 6;
+          auto scoreI = [&](int kt) -> float {
+            if (kt >= tiles || iTileC >= tiles) return 0.f;
+            const half* a = sQ + iTileC * W + h * 32;
+            const half* b = sK + kt * KP + h * 32;
+            float dot = 0.f;
+#pragma unroll
+            for (int d = 0; d < 32; ++d) dot = fmaf(__half2float(a[d]), __half2float(b[d]), dot);
+            const float bm = bMax[(h * MAX_TILES16 + iTileC) * MAX_TILES16 + kt];
+            return (isfinite(dot) && isfinite(bm)) ? dot + bm : 0.f;
+          };
+          Zg2CapRec* rec = capBuf + slotIdxCap;
+          rec->e_j[lane] = (lane < tiles) ? score(lane) : 0.f;
+          rec->e_j[lane + 32] = (lane + 32 < tiles) ? score(lane + 32) : 0.f;
+          rec->e_i[lane] = (lane < tiles) ? scoreI(lane) : 0.f;
+          rec->e_i[lane + 32] = (lane + 32 < tiles) ? scoreI(lane + 32) : 0.f;
+          if (lane == 0) {
+            rec->selector_id = 2u;
+            rec->wide_mask = (uint8_t)(LF_FL8_SEER_WIDE & 0xff);
+            rec->peak_mode = 0u;
+            rec->chains_flag = 0u;
+            rec->msa_flag = capCtx.msa_flag;
+            rec->dir = capCtx.dir;
+            rec->slot_kind = 3u;
+            rec->width = 1u;
+            rec->pass = capCtx.pass;
+            rec->block = capCtx.block;
+            rec->head = (int16_t)h;
+            rec->tiles = (int16_t)tiles;
+            rec->rg_or_line = g;
+            rec->i_tile = (int16_t)iTileC;
+            rec->q_tile = (int16_t)qt;
+            rec->chain_floor = chainFloor;
+            rec->pin_tail_bit = 0ull;
+            rec->f_mask = chainFloor & fullM;
+            rec->m_pre = m & fullM;
+            rec->m_post = m & fullM;
+            rec->b_pre = (uint32_t)__popcll(m & fullM);
+            rec->b_post = (uint32_t)__popcll(m & fullM);
+            rec->wf_count = 0u;
+            rec->top_k = (uint32_t)kWant;
+          }
+        }
+      }
+#endif
     }
     if (lane == 0) out[h * MAX_TILES16 + qt] = m;
   }
@@ -2144,10 +2312,17 @@ __global__ void __launch_bounds__(32 * WIDE_WARPS, 1) seerWideMaskK(
   }
 #else
   (void)q8; (void)kv; (void)bMax; (void)n; (void)tiles; (void)heads; (void)topK; (void)chainFloor; (void)spBuf;
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+  (void)capBuf; (void)capCnt; (void)capCtx;
+#endif
 #endif
 }
 void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias, int n, int stride, int heads, int topK,
-                          WideFloor chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream) {
+                          WideFloor chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+                          , Zg2CapRec* capBuf, uint32_t* capCnt, Zg2CapCtx capCtx
+#endif
+                          ) {
   const int tiles = (n + 63) / 64;
 #if LF_FL_SEER_WIDE_JOINT
   const int rg4 = (n + 3) / 4;
@@ -2163,25 +2338,45 @@ void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias
   if (tiles <= 16 && !needPair) {
     seerWideJointMaskK<16, false><<<dim3((unsigned)rg4, (unsigned)heads), JointCTA<16>::threads, 0, stream>>>(
         q8, kv, bMax, n, tiles, heads, 2u, chainFloor,
-        massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL8_SEER_WIDE_JOINT_MAX_K, pinLast, spBuf);
+        massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL8_SEER_WIDE_JOINT_MAX_K, pinLast, spBuf
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+        , capBuf, capCnt, capCtx
+#endif
+        );
   } else if (tiles <= 16) {
     seerWideJointMaskK<16, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), JointCTA<16>::threads, 0, stream>>>(
         q8, kv, bMax, n, tiles, heads, 2u, chainFloor,
-        massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL8_SEER_WIDE_JOINT_MAX_K, pinLast, spBuf);
+        massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL8_SEER_WIDE_JOINT_MAX_K, pinLast, spBuf
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+        , capBuf, capCnt, capCtx
+#endif
+        );
   } else
 #endif
   if (tiles <= 32 && !needPair) {
     seerWideJointMaskK<32, false><<<dim3((unsigned)rg4, (unsigned)heads), 256, 0, stream>>>(
         q8, kv, bMax, n, tiles, heads, 2u, chainFloor,
-        massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL8_SEER_WIDE_JOINT_MAX_K, pinLast, spBuf);
+        massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL8_SEER_WIDE_JOINT_MAX_K, pinLast, spBuf
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+        , capBuf, capCnt, capCtx
+#endif
+        );
   } else if (tiles <= 32) {
     seerWideJointMaskK<32, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
         q8, kv, bMax, n, tiles, heads, 2u, chainFloor,
-        massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL8_SEER_WIDE_JOINT_MAX_K, pinLast, spBuf);
+        massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL8_SEER_WIDE_JOINT_MAX_K, pinLast, spBuf
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+        , capBuf, capCnt, capCtx
+#endif
+        );
   } else {
     seerWideJointMaskK<64, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
         q8, kv, bMax, n, tiles, heads, 2u, chainFloor,
-        massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL8_SEER_WIDE_JOINT_MAX_K, pinLast, spBuf);
+        massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL8_SEER_WIDE_JOINT_MAX_K, pinLast, spBuf
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+        , capBuf, capCnt, capCtx
+#endif
+        );
   }
   (void)topK;
   return;
@@ -2194,7 +2389,11 @@ void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias
   }
   biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
   seerWideMaskK<<<(n + 3) / 4, 32 * WIDE_WARPS, (size_t)tiles * (heads * 64 + 2) * sizeof(half), stream>>>(
-      q8, kv, bMax, n, tiles, heads, topK, fixedFloor(chainFloor), spBuf);
+      q8, kv, bMax, n, tiles, heads, topK, fixedFloor(chainFloor), spBuf
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+      , capBuf, capCnt, capCtx
+#endif
+      );
 }
 #endif
 #if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12

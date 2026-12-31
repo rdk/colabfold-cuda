@@ -2636,6 +2636,9 @@ static int foldMain(int argc, char** argv) {
         flash_d16_sp::STATE.passActive = wantFlashD16Sp;
       }
 #endif
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+      seer::metaWide().curPass = pass;
+#endif
       opm0::pass(t, pass, lastPass);
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       if (pass == 0) {

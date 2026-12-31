@@ -8145,6 +8145,17 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         const bool gridOut8 = fp8Phase90();
         if (gridOut8 && g256K8 && !m && (D == 32 || D == 64) && (C % 16) == 0 && (Wd % 16) == 0 && prs <= (size_t)INT_MAX &&
             (!tr || RESIDUAL_UNTRANSPOSED || trOut8Ok)) {
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+          {
+            auto& mw = seer::metaWide();
+            mw.curDir = (uint8_t)(tr ? 1 : 0);
+            mw.curMsa = (uint8_t)(pre.compare(0, 16, "trunk.msaBlocks.") == 0 ? 1 : 0);
+            int blk = -1;
+            const size_t dot = pre.find("Blocks.");
+            if (dot != std::string::npos) blk = std::atoi(pre.c_str() + dot + 7);
+            mw.curBlock = blk;
+          }
+#endif
           // Chai-1 reaches the E4M3 ceiling at 8 above ~500 tokens (H100A 8a82e3a); use 4 for Chai-1, 8 elsewhere.
           const float gridOut8Sc = (M.flag("trunk.dialect.chaiMsaFeatures") ? 4.f : 8.f);
           if (GRID_JOIN.want && GRID_JOIN.g8 && r0 == 0 && rows == (size_t)n && !trOut) {

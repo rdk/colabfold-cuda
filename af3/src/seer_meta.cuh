@@ -262,6 +262,17 @@
 #ifndef LF_FL_SEER_WIDE_JOINT_MIN_K
 #define LF_FL_SEER_WIDE_JOINT_MIN_K 3
 #endif
+// Minimal capture-only ZG2 Hopper hook (default OFF, zero selection/SASS change when 0):
+// records <= 512 stratified real 64-key tile selector inputs/masks (original E_j untouched).
+#ifndef LF_FL8_SEER_WIDE_ZG2_CAPTURE
+#define LF_FL8_SEER_WIDE_ZG2_CAPTURE 0
+#endif
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE != 0 && LF_FL8_SEER_WIDE_ZG2_CAPTURE != 1
+#error "LF_FL8_SEER_WIDE_ZG2_CAPTURE must be 0 or 1"
+#endif
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE && !LF_FL8_SEER_WIDE
+#error "LF_FL8_SEER_WIDE_ZG2_CAPTURE requires LF_FL8_SEER_WIDE"
+#endif
 #define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0 || LF_FL16_SEER_WIDE != 0 || LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0 || LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12)
 #if (LF_FL_SEER_JOINT || LF_FL_SEER_WIDE_JOINT) && !LF_FL_SEER_MEAN64
 #error "LF_FL_SEER_JOINT / LF_FL_SEER_WIDE_JOINT require LF_FL_SEER_MEAN64"
@@ -329,6 +340,42 @@ struct WideFloor {
 };
 #else
 using WideFloor = uint64_t;
+#endif
+#if LF_FL8_SEER_WIDE && LF_FL8_SEER_WIDE_ZG2_CAPTURE
+static constexpr uint32_t ZG2_CAP_MAX = 512u;
+struct Zg2CapRec {
+  uint8_t selector_id;   // 1=seerWideJointMaskK, 2=seerWideMaskK (fallback)
+  uint8_t wide_mask;     // LF_FL8_SEER_WIDE bitmask
+  uint8_t peak_mode;     // LF_FL8_SEER_WIDE_PEAK (0/1/2)
+  uint8_t chains_flag;   // LF_FL8_SEER_WIDE_CHAINS (0/1)
+  uint8_t msa_flag;      // 1=msaBlocks, 0=pair/mixer
+  uint8_t dir;           // 0=row (!tr), 1=col (tr)
+  uint8_t slot_kind;     // 0=quad, 1=trip, 2=pair, 3=fallback_qt
+  uint8_t width;         // query tile width (4/3/2/1)
+  int16_t pass;          // trunk pass (0..lastPass)
+  int16_t block;         // parsed block index from prefix (-1 unknown)
+  int16_t head;          // attention head
+  int16_t tiles;         // live 64-token tile count (<= 64)
+  int32_t rg_or_line;    // row group (rg / 2*blkIdx) or g in fallback
+  int16_t i_tile;        // (chunkRow0 + rStart) >> 6
+  int16_t q_tile;        // q0 (or qt in fallback)
+  uint64_t chain_floor;  // fixedFloor(floor)
+  uint64_t pin_tail_bit; // pinTailBit (0 in fallback)
+  uint64_t f_mask;       // chainFloor | pinTailBit | pinRowSpan
+  uint64_t m_pre;        // mask before WideFloor (+ before WIDE_PEAK==1)
+  uint64_t m_post;       // final mask written to spBuf
+  uint32_t b_pre;        // popcll(m_pre)
+  uint32_t b_post;       // popcll(m_post)
+  uint32_t wf_count;     // WideFloor group count (0 when CHAINS=0)
+  uint32_t top_k;        // kWant in fallback (0 in joint)
+  float e_j[64];         // exact E_j[0..tiles-1] from SMEM sW (or dot+bMax fallback)
+  float e_i[64];         // exact E_i[0..tiles-1] from SMEM sW[hf][i_tile] (or dot+bMax fallback)
+};
+struct Zg2CapCtx {
+  int16_t pass, block;
+  uint8_t dir, msa_flag;
+  uint32_t wf_count;
+};
 #endif
 
 static constexpr int MAX_N     = 2048;
@@ -916,6 +963,13 @@ struct MetaWide {
 #if LF_FL8_SEER_WIDE_CHAINS
   WideFloor floor{};
 #endif
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+  Zg2CapRec* capBuf = nullptr;
+  uint32_t* capCnt = nullptr;
+  int curPass = -1, curBlock = -1;
+  uint8_t curDir = 0, curMsa = 0;
+  uint64_t selCalls = 0, consHits = 0, msaSelCalls = 0, msaConsHits = 0;
+#endif
   bool ready(int length, int h) {
     if (length != n || (h != heads && h != msaHeads)) return false;
     if (sp) return true;
@@ -926,7 +980,12 @@ struct MetaWide {
 };
 inline MetaWide& metaWide() { static LF_TLS MetaWide m{}; return m; }
 void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias, int n, int stride, int heads, int topK,
-                          WideFloor chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream);
+                          WideFloor chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream
+#if LF_FL8_SEER_WIDE_ZG2_CAPTURE
+                          , Zg2CapRec* capBuf = nullptr, uint32_t* capCnt = nullptr,
+                          Zg2CapCtx capCtx = {}
+#endif
+                          );
 #endif
 inline bool launchMeanSelector(const half* bias, bool biasT, int n, int stride, int heads, cudaStream_t stream,
                                int minN = LF_FL16_SEER_MIN_N, int topK = LF_FL16_SEER_K) {
