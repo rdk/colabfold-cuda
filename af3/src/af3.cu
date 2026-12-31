@@ -43,6 +43,7 @@
 #if LF_KSHARD == 0
 #include "trunk_driver.h"      // (the trunk's host code compiles in trunk_driver_tu.cu)
 #endif
+#include "recycle_gate.h"
 #include "trim16_mode.h"
 #include "atom.cuh"
 #include "diffusion_driver.h"
@@ -229,6 +230,7 @@ static int foldMain(int argc, char** argv) {
   // The dialect sets the per-pass limit (Boltz-2 permits 16,384 rows). The input can ask for fewer.
   int msaCap = 1024;            // (a family's own where its dialect says: msaDepth, set once the input is read)
   bool fast = false, profile = false; int steps = 200, recycles = 3, samples = 1; double recycleTolerance = 0;   // 3 recycles: the page's default
+  recycle_gate::Config recycleGate;
   DiffusionOptions diffusion;     // --schedule=geometric, --update=exponential, --no-churn (sampler.cuh)
   // --af3-defaults: AlphaFold 3's own run_alphafold.py settings - 10 recycles (11 trunk passes) and
   // 5 diffusion samples - where the command does not set them; the plain defaults are the page's
@@ -264,6 +266,9 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--recycles=", 11)) { if (!lf::intFlag("--recycles", argv[i] + 11, recycles, 0, 1000)) return 1; }
     else if (!strncmp(argv[i], "--memory=", 9)) { if (!lf::doubleFlag("--memory", argv[i] + 9, memoryGB, 0)) return 1; }   // GB this process may hold (common.cuh, memBudget)
     else if (!strncmp(argv[i], "--recycle-tolerance=", 20)) { if (!lf::doubleFlag("--recycle-tolerance", argv[i] + 20, recycleTolerance, 0)) return 1; }   // angstroms; 0 off
+    else if (!strcmp(argv[i], "--recycle-polish")) recycleGate.polish = true;
+    else if (!strncmp(argv[i], "--recycle-gate=", 15)) { std::string rgErr; if (!recycle_gate::parse(argv[i] + 15, recycleGate, rgErr)) { fprintf(stderr, "%s\n", rgErr.c_str()); return 1; } }
+    else if (!strncmp(argv[i], "--recycle-min-pass=", 19)) { if (!lf::intFlag("--recycle-min-pass", argv[i] + 19, recycleGate.minPass, 2, 1000)) return 1; recycleGate.minPassSet = true; }
     else if (!strncmp(argv[i], "--samples=", 10)) { if (!samplesFlag(argv[i] + 10, samples)) return 1; }
     else if (!strcmp(argv[i], "--af3-defaults")) af3Defaults = true;
     else if (!strcmp(argv[i], "--defaults")) modelDefaults = true;   // the model's own package's (nativeRunSettings)
@@ -320,6 +325,18 @@ static int foldMain(int argc, char** argv) {
   }
   if (pairFp32 && !embeddingsOnly) {
     fprintf(stderr, "--pair-precision=fp32 requires --embeddings-only\n"); return 1;
+  }
+  if (recycleGate.polish && !recycleGate.on && recycleTolerance <= 0) {
+    fprintf(stderr, "--recycle-polish requires --recycle-tolerance or --recycle-gate\n"); return 1;
+  }
+  if (recycleGate.on && recycleTolerance > 0) {
+    fprintf(stderr, "--recycle-gate cannot be combined with --recycle-tolerance\n"); return 1;
+  }
+  if (recycleGate.minPassSet && !recycleGate.on) {
+    fprintf(stderr, "--recycle-min-pass requires --recycle-gate\n"); return 1;
+  }
+  if (recycleGate.on && !approxAllowed(2)) {
+    fprintf(stderr, "--recycle-gate requires --approx=2\n"); return 1;
   }
   if (pairFp32 && !serveDir.empty()) {
     fprintf(stderr, "--pair-precision is a job's flag, not the server's\n"); return 1;
@@ -1643,7 +1660,7 @@ static int foldMain(int argc, char** argv) {
     else if (sh::ON) {
       // phase 2: the pair sharded by rows (makeTrunk gave each rank its slab); the trunk on slabs, its pair gathered
       // onto rank 0 after the last pass
-      if (!framesDir.empty() || recycleTolerance > 0) { fprintf(stderr, "a sharded pair: no --frames or --recycle-tolerance yet\n"); return 1; }
+      if (!framesDir.empty() || recycleTolerance > 0 || recycleGate.active()) { fprintf(stderr, "a sharded pair: no --frames, --recycle-tolerance, or --recycle-gate yet\n"); return 1; }
       printf("trunk: the pair sharded over %d GPUs, %d rows here\n", mg::WORLD, t.shardRows);
     } else {
     const size_t pc = (size_t)t.n * t.n * t.C;
@@ -1658,6 +1675,9 @@ static int foldMain(int argc, char** argv) {
   MEM_PHASE = "trunk";
   printf("trunk: %d tokens, %d MSA rows, pair %d, single %d, msa %d; %s path\n", t.n, t.S, t.C, t.Cs, t.Cm,
          fast ? "f16" : "f32");
+  if (recycleGate.on && (M.flag("trunk.dialect.recycleFromInit") || t.native || t.mcOn)) {
+    fprintf(stderr, "--recycle-gate is not supported with recycleFromInit, protenix native draw, or dropout\n"); return 1;
+  }
   if (t.native && t.drawn) printf("trunk: protenix's MSA draw - a count of 1 to %d rows afresh each pass\n", t.Smax);
   else if (t.drawn) printf("trunk: the %d MSA rows drawn from %d afresh each pass (%s)\n", t.S, t.P, t.slot ? "slot" : t.drawMode.c_str());
   if (!embeddingsOnly) {
@@ -1833,13 +1853,50 @@ static int foldMain(int argc, char** argv) {
     // (the page's rule, shared/af3/feature-convergence.js shouldStopRecycling - one crossing is not enough, GB1's trunk
     // dips under 0.5 A and then moves 1.09 A); off (0) by default, as on the page
     std::vector<double> changes;
+    recycle_gate::State rgState;
     int passesRun = lastPass + 1;
-    auto converged = [&](int pass) {
+    auto stopAfter = [&](int pass) {
+      if (recycle_gate::wantStop(rgState, pass)) {
+        printf("trunk: polish pass complete (%s) after %d passes\n", recycle_gate::clsName(rgState.cls), pass + 1);
+        passesRun = pass + 1;
+        return true;
+      }
+      if (recycleGate.on) {
+        if (!recycleGate.probe &&
+            (pass == lastPass || (pass > recycleGate.minPass && rgState.cls != recycle_gate::Cls::Pass3Wait)))
+          return false;
+        const double c = distogramChange(t, pass);
+        changes.push_back(c);
+        const size_t k = changes.size();
+        if (recycleGate.probe) {
+          if (pass >= 1) {
+            const double prev = (k >= 2) ? changes[k - 2] : -1.0;
+            const double rho = (prev > 0.0 && std::isfinite(prev) && std::isfinite(c)) ? (c / prev) : -1.0;
+            printf("rg-probe: pass=%d d=%.6f rho=%.6f drawn=%d n=%d\n", pass, c, rho, t.drawn ? 1 : 0, t.n);
+          }
+          return false;
+        }
+        if (pass == recycleGate.minPass && k >= 3) {
+          recycle_gate::classifyPass2(recycleGate, rgState, changes[k - 2], c, -1.0, t.drawn, pass, lastPass);
+          printf("rg-gate: pass=%d cls=%s d1=%.6f d2=%.6f rho=%.6f drawn=%d polishAt=%d\n",
+                 pass, recycle_gate::clsName(rgState.cls), rgState.d1, rgState.d2, rgState.rho2, t.drawn ? 1 : 0, rgState.polishAt);
+        } else if (pass == recycleGate.minPass + 1 && rgState.cls == recycle_gate::Cls::Pass3Wait) {
+          recycle_gate::classifyPass3(recycleGate, rgState, c, -1.0, t.drawn, pass, lastPass);
+          printf("rg-gate: pass=%d cls=%s d3=%.6f drawn=%d polishAt=%d\n",
+                 pass, recycle_gate::clsName(rgState.cls), rgState.d3, t.drawn ? 1 : 0, rgState.polishAt);
+        }
+        return false;
+      }
       if (recycleTolerance <= 0 || pass == lastPass) return false;
       double c = distogramChange(t, pass);
       changes.push_back(c);
       size_t k = changes.size();
       if (k < 3 || changes[k - 1] >= recycleTolerance || changes[k - 2] >= recycleTolerance) return false;
+      if (recycleGate.polish) {
+        rgState.polishAt = pass + 1;
+        printf("trunk: converged at %.2f A after %d passes, scheduling polish pass %d\n", changes[k - 1], pass + 1, pass + 2);
+        return false;
+      }
       printf("trunk: converged at %.2f A after %d passes\n", changes[k - 1], pass + 1);
       passesRun = pass + 1;
       return true;
@@ -1928,6 +1985,7 @@ static int foldMain(int argc, char** argv) {
       narrowGraph = &molGraph;
 #endif
     bool recycledEagerly = false, graphRefused = false;     // (a capture is sized by an eager recycle pass before it)
+    const bool breaksEarly = recycleGate.breaksEarly(recycleTolerance);
 #if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
     const auto& flashD16SpPol = flash_d16_sp::policy();
     const int flashD16SpLimit = flash_d16_sp::passLimit(lastPass, flashD16SpPol.passes);
@@ -1955,7 +2013,7 @@ static int foldMain(int argc, char** argv) {
     const bool flashD16SpJob = flashD16SpModelD16 && sparseAllowed() && approxAllowed(2) && lfmath::allowApprox() &&
         flash_d16_sp::jobPolicyEligible(
             fast, proc().f32, sparseAllowed(), lfmath::allowApprox(), proc().approx,
-            ccOf(), flashD16SpArchReady, sharded(t), recycleTolerance, t.n, lastPass, flashD16SpPol);
+            ccOf(), flashD16SpArchReady, sharded(t), breaksEarly ? recycleTolerance : 0.0, t.n, lastPass, flashD16SpPol);
     flash_d16_sp::STATE.resetJob();
     // Unwinding-safe RAII guard: resets TLS flags noexcept without cudaDeviceSynchronize()
     // (trunkGraph is destroyed noexcept by trunkGraphGuard; bMax/spBuf are freed by FORGET_HOOKS when idle).
@@ -1977,7 +2035,7 @@ static int foldMain(int argc, char** argv) {
     // The full packed 8-bit path chooses its selector before graph capture. Keep the final pass dense.
     fl90::SPARSE_QK_PASS = false;
     const bool qkJob = approxAllowed(2) && fast && hopperKernels() && fp8Asked90() && flSpLimit > 0 &&
-        t.C == 128 && t.n >= 769 && t.n <= 2048 && !sharded(t) && recycleTolerance <= 0 &&
+        t.C == 128 && t.n >= 769 && t.n <= 2048 && !sharded(t) && !breaksEarly &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED;
     if (qkJob) (void)fl90::spBufDev();
 #endif
@@ -1990,7 +2048,7 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL_SP_QK
         !qkJob &&
 #endif
-        !sharded(t) && recycleTolerance <= 0 &&
+        !sharded(t) && !breaksEarly &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED;
 #if LF_FL8_SP_SEER_4K != 0
     const bool wantMean8 = seer8Base && approxAllowed(2) && t.C == 128 &&
@@ -2006,7 +2064,7 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_FL8_SEER_WIDE
     const bool seer8WideJob = (seerWideHeads > 0 || seerWideMsaHeads > 0) && fast && hopperKernels() && fp8Asked90() && lfmath::allowApprox() && approxAllowed(2) &&
-        flSpLimit > 0 && !sharded(t) && recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
+        flSpLimit > 0 && !sharded(t) && !breaksEarly && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
         t.n >= LF_FL8_SEER_WIDE_MIN_N && t.n <= seer::MAX_N16 && M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n;
 #else
     constexpr bool seer8WideJob = false;
@@ -2022,7 +2080,7 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL16_SP_SEER != 0
     const bool seer16Job = seer16Model && fast && approxAllowed(2) && lfmath::allowApprox() &&
         !fp8Asked90() && hopperKernels() && flSpLimit > 0 && t.C == 128 &&
-        t.n >= LF_FL16_SEER_MIN_N && t.n <= seer::MAX_N16 && !sharded(t) && recycleTolerance <= 0 &&
+        t.n >= LF_FL16_SEER_MIN_N && t.n <= seer::MAX_N16 && !sharded(t) && !breaksEarly &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
         fl90::kv16PackWillConsume(t.n, 4, 32) && M.has("batch.asymId") &&
         M.len("batch.asymId") == (size_t)t.n && fl90::prepareSeer16(t.n);
@@ -2032,7 +2090,7 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL16_SEER_WIDE != 0
     const bool seer16WideJob = seer16WideModel && fast && approxAllowed(2) && lfmath::allowApprox() &&
         !fp8Asked90() && hopperKernels() && flSpLimit > 0 && t.C > 128 &&
-        t.n >= LF_FL16_SEER_WIDE_MIN_N && t.n <= seer::MAX_N16 && !sharded(t) && recycleTolerance <= 0 &&
+        t.n >= LF_FL16_SEER_WIDE_MIN_N && t.n <= seer::MAX_N16 && !sharded(t) && !breaksEarly &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
         fl90::gated4x4VScale(t.n, t.C / 32, 32) != 1.f &&
         M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n;
@@ -2045,7 +2103,7 @@ static int foldMain(int argc, char** argv) {
     const bool d64PackedOnly = LF_FL64_SEER_AUTO && fp8Asked90();
     const bool seerD64Job = seerD64Model && fast && approxAllowed(2) && lfmath::allowApprox() &&
         hopperKernels() && flSpLimit > 0 && t.C == 256 &&
-        t.n <= seer::MAX_N16 && !sharded(t) && recycleTolerance <= 0 &&
+        t.n <= seer::MAX_N16 && !sharded(t) && !breaksEarly &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
         gemm16Sms() >= 114 &&
         M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n &&
@@ -2065,7 +2123,7 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL_SP_QK
         !qkJob &&
 #endif
-        !sharded(t) && recycleTolerance <= 0 && (MASK_ALL_ONES || !t.pairMask) &&
+        !sharded(t) && !breaksEarly && (MASK_ALL_ONES || !t.pairMask) &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
         !M.flag("trunk.dialect.bf16TriAttBias") && gridFusedFits() &&
         M.has("trunk.pairformerBlocks.0.pairAttention1.heads") &&
@@ -2191,7 +2249,7 @@ static int foldMain(int argc, char** argv) {
     if (ccOf() == 89 && fast && approxAllowed(2) && sparseAllowed() && lastPass > 0 &&
         t.n >= LF_SEER_SM89_MIN_N && t.n <= LF_SEER_SM89_MAX_N &&
         ((t.C == 128 && fp8Attn()) || (LF_SEER_SM89_WIDE && (t.C == 256 || t.C == 320) && seerPairD == 32)) &&
-        !sharded(t) && recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
+        !sharded(t) && !breaksEarly && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
         M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n) {
 #if LF_SEER_SM89_SKIP_SAT
       uint64_t chainFloor89 = 0ull;
@@ -2353,6 +2411,11 @@ static int foldMain(int argc, char** argv) {
     }
 #endif
     for (int pass = 0; pass <= lastPass; ++pass) {
+      const int lastEff = (pass == rgState.polishAt) ? pass : lastPass;
+#if LF_FL_SP_PASSES != 0
+      const int flSpEff = (pass == rgState.polishAt) ? std::min(flSpLimit, pass) : flSpLimit;
+#endif
+      if (pass == rgState.polishAt && trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
       // 🔴 THE PASS COUNTER FROM THE LOOP, NOT FROM embed(): embed() advances t.pass on the host, and a replayed graph runs
       // no host code - so from the second replay on every pass drew the CAPTURED pass's rows again (passes 4-9 of a
       // 10-pass fold all read pass 3's 1,280 rows). Every fold that recycles through the graph (>= 7 recycles or >= 200
@@ -2362,7 +2425,7 @@ static int foldMain(int argc, char** argv) {
 #if LF_SPARSE_GRID80_D64
       if (sparsegrid80_d64::ON) {
         if (pass == 0) (void)sparsegrid80_d64::prepareCfg(STREAM);
-        sparsegrid80_d64::setPassConfig(pass == lastPass, STREAM);
+        sparsegrid80_d64::setPassConfig(pass == lastEff, STREAM);
       }
 #endif
 #if LF_PAIR_MLA && LF_PAIR_MLA_LATE && defined(LF_AF3_MAIN_TU)
@@ -2391,19 +2454,19 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
       if (seerBwJob && (pass == 0 || BW_SELECTOR.used)) seerJob = true;
 #endif
-      const bool wantFlSp = seerJob && pass < flSpLimit;
+      const bool wantFlSp = seerJob && pass < flSpEff;
 #elif LF_FL_SP_QK
       const bool wantFlSp = false;
 #else
       const bool wantFlSp = fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N && !sharded(t) &&
-                            recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-                            lfmath::allowApprox() && (pass < flSpLimit);
+                            !breaksEarly && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                            lfmath::allowApprox() && (pass < flSpEff);
 #endif
 #if LF_FL_SP_QK
       // SPARSE_PASS stays false during QK selection, so neither fused writer emits SEER metadata.
       if (qkJob) {
-        if (pass == flSpLimit && trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
-        fl90::SPARSE_QK_PASS = pass < flSpLimit;
+        if (pass == flSpEff && trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+        fl90::SPARSE_QK_PASS = pass < flSpEff;
       } else
 #endif
       if (pass == 0) {
@@ -2424,7 +2487,7 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_SEER_SM89
       {
-        const bool wantSm89Sp = seerSm89Job && pass < lastPass;
+        const bool wantSm89Sp = seerSm89Job && pass < lastEff;
         if (pass == 0) {
           seer_sm89::SPARSE_PASS = wantSm89Sp;
         } else if (wantSm89Sp != seer_sm89::SPARSE_PASS) {
@@ -2436,12 +2499,12 @@ static int foldMain(int argc, char** argv) {
 #if LF_TRI_QUAD
       if (triquad::ST.foldOn) {
         // Keep lastPass 100% dense: split graph before lastPass.
-        if (pass == lastPass && trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
-        triquad::beginPass(pass, lastPass);
+        if (pass == lastEff && trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+        triquad::beginPass(pass, lastEff);
       }
 #endif
 #if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
-      const bool wantFlashD16Sp = flashD16SpJob && (pass < flashD16SpLimit);
+      const bool wantFlashD16Sp = flashD16SpJob && (pass < flashD16SpLimit) && (pass != rgState.polishAt);
       if (pass == 0) {
         flash_d16_sp::STATE.passActive = wantFlashD16Sp;
       } else if (wantFlashD16Sp != flash_d16_sp::STATE.passActive) {
@@ -2449,7 +2512,7 @@ static int foldMain(int argc, char** argv) {
         flash_d16_sp::STATE.passActive = wantFlashD16Sp;
       }
 #endif
-      opm0::pass(t, pass, lastPass);
+      opm0::pass(t, pass, lastEff);
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       if (pass == 0) {
         // (the first pass sizes the capture too - merge review R04: the graph from the second pass, not the third, on every
@@ -2462,7 +2525,7 @@ static int foldMain(int argc, char** argv) {
 #endif
         if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
         recycledEagerly = true;
-        afterPass(pass); if (converged(pass)) break; continue;
+        afterPass(pass); if (stopAfter(pass)) break; continue;
       }
       TRI_PROD8.beginPass(pass, fast && t.C == 128 && (prod8Tokens(t.n) || (t.n > 384 && t.n <= 400)) && lastPass > 0);
       // (capturing and instantiating costs ~15 ms and a replayed pass saves ~2 ms at 68 tokens, more
@@ -2475,22 +2538,23 @@ static int foldMain(int argc, char** argv) {
       const bool shardGraph = sharded(t);
       // (nor protenix's: its MSA's row count and its dropout's key change pass to pass, which a replayed graph would fix)
       if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
+          (pass == rgState.polishAt) ||
 #if LF_FL_SP_QK && LF_FL_SP_PASSES != 0
-          (qkJob && !trunkGraph && pass == lastPass) ||
+          (qkJob && !trunkGraph && pass == lastEff) ||
 #endif
 #if LF_SEER_SM89
-          (seerSm89Job && !trunkGraph && pass == lastPass) ||
+          (seerSm89Job && !trunkGraph && pass == lastEff) ||
 #endif
 #if LF_TRI_QUAD
-          (triquad::ST.foldOn && !trunkGraph && (pass == lastPass || (pass == 1 && lastPass >= 2))) ||
+          (triquad::ST.foldOn && !trunkGraph && (pass == lastEff || (pass == 1 && lastPass >= 2))) ||
 #endif
 #if LF_FL_SP_SEER != 0 && LF_FL_SP_PASSES != 0
-          (seerJob && !trunkGraph && pass == lastPass) ||
+          (seerJob && !trunkGraph && pass == lastEff) ||
 #else
-          (LF_FL_SP_PASSES != 0 && !trunkGraph && pass == lastPass && fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N && recycleTolerance <= 0) ||
+          (LF_FL_SP_PASSES != 0 && !trunkGraph && pass == lastEff && fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N && !breaksEarly) ||
 #endif
 #if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
-          (flashD16SpJob && !trunkGraph && pass == lastPass) ||
+          (flashD16SpJob && !trunkGraph && pass == lastEff) ||
 #endif
           // (and from 192 tokens to 255 the first three passes, with 7 recycles or more: a pass's kernels there outlast
           // the launches that queue them, so three eager passes leave the GPU enough queued work to hide the capture and
@@ -2499,7 +2563,7 @@ static int foldMain(int argc, char** argv) {
           (!trunkGraph && pass < 3 && lastPass >= 7 && t.n >= 192 && t.n < 256) ||
           (!trunkGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         SCRATCH_ASKED.clear();
-        recyclePass(); recycledEagerly = true; afterPass(pass); if (converged(pass)) break; continue;
+        recyclePass(); recycledEagerly = true; afterPass(pass); if (stopAfter(pass)) break; continue;
       }
       if (!trunkGraph) {
 #if LF_GLU256_80
@@ -2512,12 +2576,12 @@ static int foldMain(int argc, char** argv) {
         if (made == cudaErrorMemoryAllocation && !shardGraph) {     // (room for the pass's buffers, but not for its graph too)
           cudaGetLastError(); trunkGraph = nullptr; graphRefused = true;
           t.pass = pass;     // (the capture advanced it, and ran nothing)
-          recyclePass(); afterPass(pass); if (converged(pass)) break; continue;
+          recyclePass(); afterPass(pass); if (stopAfter(pass)) break; continue;
         }
         CK(made);
       }
       CK(cudaGraphLaunch(trunkGraph, STREAM));
-      afterPass(pass); if (converged(pass)) break;
+      afterPass(pass); if (stopAfter(pass)) break;
     }
 #if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
     flash_d16_sp::STATE.passActive = false;
@@ -2562,6 +2626,7 @@ static int foldMain(int argc, char** argv) {
     SLOT_CAPTURED.clear();      // (no graph holds them now: OpenDDE's structural stage could not give back 1.9 GB after a smaller job - CODEX)
     if (M.has("batch.rnaTemplates")) releaseScratchStream({ "nucleo." });     // (a replayed graph kept them: 1 to 2 GB at 1,440 tokens - CODEX)
     if (t.opm0Have || t.opm0U) { releaseScratch({ "keep894." }); SCRATCH_ASKED.erase("keep894.u"); SCRATCH_ASKED.erase("keep894.ln"); t.opm0U = nullptr; t.opm0Ln = nullptr; opm0::reset(t); }
+    if ((recycleTolerance > 0 || recycleGate.on) && !saveDistogram && !tapContacts) releaseScratchStream({ "disto." });
     // the trunk's scratch, given back where its MSA outweighs the pair: chai-1 reads its whole alignment (up to 16,384
     // rows), and on CASP17 12er (947 tokens, 10,000 rows) the trunk's 32.75 GB of MSA-sized scratch, taken while the
     // card had the room, left the distogram's contacts 0.27 GB short on a 40 GB A100 (pairToF32 releases it only for
@@ -3759,6 +3824,10 @@ static int foldMain(int argc, char** argv) {
     const bool embeddings0 = saveEmbeddings, distogram0 = saveDistogram;
     const bool interEmbeddings0 = saveInterchainEmbeddings, interDistogram0 = saveInterchainDistogram;
     const bool fast0 = fast, diff0 = DIFF_HALF, atom0 = ATOM_HALF, conf0 = CONF_HALF, tf320 = F32_TF32;
+    const recycle_gate::Config recycleGate0 = recycleGate;
+    const double recycleTolerance0 = recycleTolerance;
+    recycleGate = recycle_gate::Config{};
+    recycleTolerance = 0.0;
     inputs = {first, again}; outs = {firstOut, "/dev/null"};
     recycles = 5; steps = 200; samples = 3; seedsArg.clear(); affinityPass = true;
     framesDir.clear(); saveEmbeddings = saveDistogram = saveInterchainEmbeddings = saveInterchainDistogram = false;     // (the pass streams and saves nothing)
@@ -3775,6 +3844,8 @@ static int foldMain(int argc, char** argv) {
       saveEmbeddings = embeddings0; saveDistogram = distogram0;
       saveInterchainEmbeddings = interEmbeddings0; saveInterchainDistogram = interDistogram0;
       fast = fast0; DIFF_HALF = diff0; ATOM_HALF = atom0; CONF_HALF = conf0; F32_TF32 = tf320;
+      recycleGate = recycleGate0;
+      recycleTolerance = recycleTolerance0;
       inputs = {first}; outs = {firstOut}; out = firstOut;
       done = affinityDone;
       affinityPass = affinityDone = false; affinityX.clear(); affinityIptm = 0;
@@ -3818,7 +3889,7 @@ static int foldMain(int argc, char** argv) {
     // --recycle-tolerance, --save-* and --chai-second-order handed to a server (cf-af3 --server=<dir>) folded as
     // though they were not there
     const int steps0 = steps, recycles0 = recycles, samples0 = samples;
-    const double sigmaMax0 = SAMPLER_SIGMA_MAX, tolerance0 = recycleTolerance; const DiffusionOptions diffusion0 = diffusion;
+    const double sigmaMax0 = SAMPLER_SIGMA_MAX, tolerance0 = recycleTolerance; const recycle_gate::Config recycleGate0 = recycleGate; const DiffusionOptions diffusion0 = diffusion;
     const auto confidence0 = confidenceMode;
     const bool embeddings0 = saveEmbeddings, embeddingsOnly0 = embeddingsOnly, pairFp320 = pairFp32, distogram0 = saveDistogram, secondOrder0 = CHAI_SECOND_ORDER;
     const bool interEmbeddings0 = saveInterchainEmbeddings, interDistogram0 = saveInterchainDistogram;
@@ -3832,7 +3903,7 @@ static int foldMain(int argc, char** argv) {
     serveJobs(serveDir, "af3", [&](const std::string& input, const std::vector<std::string>& flags) {
       steps = steps0; recycles = recycles0; samples = samples0; out = "fold.pdb"; SAMPLER_SIGMA_MAX = sigmaMax0;
       MSA_DRAW = msaDraw0;
-      diffusion = diffusion0; recycleTolerance = tolerance0;
+      diffusion = diffusion0; recycleTolerance = tolerance0; recycleGate = recycleGate0;
       confidenceSeen = false; confidenceMode = confidence0;
       saveEmbeddings = embeddings0; embeddingsOnly = embeddingsOnly0; pairFp32 = pairFp320; saveDistogram = distogram0; CHAI_SECOND_ORDER = secondOrder0;
       saveInterchainEmbeddings = interEmbeddings0; saveInterchainDistogram = interDistogram0;
@@ -3858,6 +3929,9 @@ static int foldMain(int argc, char** argv) {
         else if (f == "--native-sampler") jobNativeSampler = true;
         else if (!f.compare(0, 11, "--msa-draw=")) { if (!msaDrawFlag(f.substr(11))) return 1; setMsaDraw = true; }
         else if (!f.compare(0, 20, "--recycle-tolerance=")) { if (!lf::doubleFlag("--recycle-tolerance", f.c_str() + 20, recycleTolerance, 0)) return 1; }
+        else if (f == "--recycle-polish") recycleGate.polish = true;
+        else if (!f.compare(0, 15, "--recycle-gate=")) { std::string rgErr; if (!recycle_gate::parse(f.c_str() + 15, recycleGate, rgErr)) { fprintf(stderr, "%s\n", rgErr.c_str()); return 1; } }
+        else if (!f.compare(0, 19, "--recycle-min-pass=")) { if (!lf::intFlag("--recycle-min-pass", f.c_str() + 19, recycleGate.minPass, 2, 1000)) return 1; recycleGate.minPassSet = true; }
         else if (!f.compare(0, 13, "--confidence=")) {
           if (!lf::parseFoldConfidence(f.substr(13), confidenceMode, confidenceSeen)) return 1;
         }
@@ -3882,7 +3956,7 @@ static int foldMain(int argc, char** argv) {
         else if (int p = jobPrecisionFlag(f, !fast)) { if (p < 0) return 1; }   // (--f32 as the server's; common.cuh)
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --samples, --steps, "
-                          "--recycles, --seed(s), the sampler's, --frames, --defaults, --af3-defaults, --native-sampler, --msa-draw, --recycle-tolerance, --save-*, "
+                          "--recycles, --seed(s), the sampler's, --frames, --defaults, --af3-defaults, --native-sampler, --msa-draw, --recycle-tolerance, --recycle-polish, --recycle-gate, --recycle-min-pass, --save-*, "
                           "--embeddings-only, --pair-precision=fp32, --load-pair-embedding, --load-single-embedding, --chai-second-order, --confidence, --affinity, "
                           "--fast-affinity); the rest are the server's, given when it starts\n", f.c_str());
           return 1;
@@ -3902,6 +3976,10 @@ static int foldMain(int argc, char** argv) {
       if (loadPairPath.empty() != loadSinglePath.empty()) { fprintf(stderr, "--load-pair-embedding and --load-single-embedding must be given together\n"); return 1; }
       if (!loadPairPath.empty() && (saveEmbeddings || embeddingsOnly || !affinityChain.empty())) { fprintf(stderr, "--load-pair-embedding cannot be combined with --save-embeddings, --embeddings-only, or --affinity\n"); return 1; }
       if (pairFp32 && !embeddingsOnly) { fprintf(stderr, "--pair-precision=fp32 requires --embeddings-only\n"); return 1; }
+      if (recycleGate.polish && !recycleGate.on && recycleTolerance <= 0) { fprintf(stderr, "--recycle-polish requires --recycle-tolerance or --recycle-gate\n"); return 1; }
+      if (recycleGate.on && recycleTolerance > 0) { fprintf(stderr, "--recycle-gate cannot be combined with --recycle-tolerance\n"); return 1; }
+      if (recycleGate.minPassSet && !recycleGate.on) { fprintf(stderr, "--recycle-min-pass requires --recycle-gate\n"); return 1; }
+      if (recycleGate.on && !approxAllowed(2)) { fprintf(stderr, "--recycle-gate requires --approx=2\n"); return 1; }
       if (embeddingsOnly && (!framesDir.empty() || !affinityChain.empty() || outStem(out) == "/dev/null" || samples != 1 || seedsArg.size() > 1)) {
         fprintf(stderr, "--embeddings-only requires one seed, one sample, an output path, and no frames/affinity\n"); return 1;
       }
@@ -4093,7 +4171,9 @@ int main(int argc, char** argv) {
       for (int i = 1; i < argc; ++i)
         if (!strcmp(argv[i], "--embeddings-only") || !strncmp(argv[i], "--serve", 7) ||
             !strncmp(argv[i], "--save-", 7) || !strncmp(argv[i], "--load-", 7) ||
-            !strncmp(argv[i], "--frames", 8) || !strncmp(argv[i], "--recycle-tolerance", 19)) {
+            !strncmp(argv[i], "--frames", 8) || !strncmp(argv[i], "--recycle-tolerance", 19) ||
+            !strncmp(argv[i], "--recycle-polish", 16) || !strncmp(argv[i], "--recycle-gate", 14) ||
+            !strncmp(argv[i], "--recycle-min-pass", 18)) {
           fprintf(stderr, "several GPUs fold one job at a time: no %s\n", argv[i]); return 1;
         }
     mg::launch(world);
