@@ -222,6 +222,7 @@ static int foldMain(int argc, char** argv) {
   // The dialect sets the per-pass limit (Boltz-2 permits 16,384 rows). The input can ask for fewer.
   int msaCap = 1024;            // (a family's own where its dialect says: msaDepth, set once the input is read)
   bool fast = false, profile = false; int steps = 200, recycles = 3, samples = 1; double recycleTolerance = 0;   // 3 recycles: the page's default
+  depth_anneal::Config depthAnneal;
   DiffusionOptions diffusion;     // --schedule=geometric, --update=exponential, --no-churn (sampler.cuh)
   // --af3-defaults: AlphaFold 3's own run_alphafold.py settings - 10 recycles (11 trunk passes) and
   // 5 diffusion samples - where the command does not set them; the plain defaults are the page's
@@ -257,6 +258,11 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--recycles=", 11)) { if (!lf::intFlag("--recycles", argv[i] + 11, recycles, 0, 1000)) return 1; }
     else if (!strncmp(argv[i], "--memory=", 9)) { if (!lf::doubleFlag("--memory", argv[i] + 9, memoryGB, 0)) return 1; }   // GB this process may hold (common.cuh, memBudget)
     else if (!strncmp(argv[i], "--recycle-tolerance=", 20)) { if (!lf::doubleFlag("--recycle-tolerance", argv[i] + 20, recycleTolerance, 0)) return 1; }   // angstroms; 0 off
+    else if (!strncmp(argv[i], "--depth-anneal=", 15)) { depthAnneal.on = true; depthAnneal.spec = argv[i] + 15; }
+    else if (!strncmp(argv[i], "--depth-anneal-track=", 21)) { std::string _e; if (!depth_anneal::parseTrack(argv[i] + 21, depthAnneal.track, _e)) { fprintf(stderr, "%s\n", _e.c_str()); return 1; } }
+    else if (!strncmp(argv[i], "--depth-anneal-tail=", 20)) { if (!lf::intFlag("--depth-anneal-tail", argv[i] + 20, depthAnneal.tail, 0, 1000)) return 1; }
+    else if (!strncmp(argv[i], "--depth-anneal-iface=", 21)) { if (!lf::intFlag("--depth-anneal-iface", argv[i] + 21, depthAnneal.iface, 0, 1000)) return 1; }
+    else if (!strncmp(argv[i], "--depth-anneal-min=", 19)) { if (!lf::intFlag("--depth-anneal-min", argv[i] + 19, depthAnneal.minTokens, 1, 100000)) return 1; }
     else if (!strncmp(argv[i], "--samples=", 10)) { if (!samplesFlag(argv[i] + 10, samples)) return 1; }
     else if (!strcmp(argv[i], "--af3-defaults")) af3Defaults = true;
     else if (!strcmp(argv[i], "--defaults")) modelDefaults = true;   // the model's own package's (nativeRunSettings)
@@ -311,6 +317,9 @@ static int foldMain(int argc, char** argv) {
       (lf::unscored(confidenceMode) && mg::WORLD > 1)) {
     fprintf(stderr, "--confidence requires diffusion sampling and --confidence=none requires one GPU\n"); return 1;
   }
+  if (depthAnneal.on && !approxAllowed(2)) { fprintf(stderr, "--depth-anneal requires --approx=2\n"); return 1; }
+  if (depthAnneal.on && recycleTolerance > 0) { fprintf(stderr, "--depth-anneal cannot be combined with --recycle-tolerance\n"); return 1; }
+  if (depthAnneal.on && mg::WORLD > 1) { fprintf(stderr, "--depth-anneal requires one GPU (--gpus=1)\n"); return 1; }
   if (pairFp32 && !embeddingsOnly) {
     fprintf(stderr, "--pair-precision=fp32 requires --embeddings-only\n"); return 1;
   }
@@ -1759,6 +1768,7 @@ static int foldMain(int argc, char** argv) {
         if (g) { cudaGraphExecDestroy(g); g = nullptr; }
       }
     } trunkGraphGuard{trunkGraph};
+    depth_anneal::ElideGuard depthAnnealGuard;
     // --frames: each pass's contact map too (the page shows the trunk's after every recycle, before the
     // sampler has a structure), computed on the device, quantised to a byte a pair and tapped (AsyncTap):
     // contacts-PP-of-NN.u8, n*n bytes, probability * 255
@@ -2266,7 +2276,62 @@ static int foldMain(int argc, char** argv) {
       }
     }
 #endif
+    uint64_t daMask = 0ull;
+    int daBlocks = 0, daG = depthAnneal.tail, daGEff = depthAnneal.tail;
+    bool daJob = false, daProtected = false;
+    std::string daProtReason = "off";
+    if (depthAnneal.on) {
+      if (sharded(t)) { fprintf(stderr, "--depth-anneal requires an unsharded trunk\n"); return 1; }
+      if (M.flag("trunk.dialect.parallelPairformer")) { fprintf(stderr, "--depth-anneal does not support parallelPairformer\n"); return 1; }
+      if (M.has("trunk.pairMixerBlocks.0.singleChannels")) { fprintf(stderr, "--depth-anneal does not support pairMixerBlocks\n"); return 1; }
+      if (!approxAllowed(2)) { fprintf(stderr, "--depth-anneal requires --approx=2\n"); return 1; }
+      if (recycleTolerance > 0) { fprintf(stderr, "--depth-anneal cannot be combined with --recycle-tolerance\n"); return 1; }
+      while (M.has("trunk.pairformerBlocks." + std::to_string(daBlocks) + ".singleChannels")) ++daBlocks;
+      std::string daErr;
+      if (!depth_anneal::parseSpec(depthAnneal.spec, daBlocks, daMask, daErr)) {
+        fprintf(stderr, "%s\n", daErr.c_str());
+        return 1;
+      }
+      daProtected = depth_anneal::isProtectedJob(M, t.n, daProtReason);
+      daGEff = daG + (daProtected ? depthAnneal.iface : 0);
+      daJob = (t.n >= depthAnneal.minTokens) && (lastPass - daGEff >= 1);
+      int daMsa = 0;
+      if (!M.flag("trunk.dialect.msaFree")) {
+        while (M.has("trunk.msaBlocks." + std::to_string(daMsa) + ".pairChannels")) ++daMsa;
+      }
+      int daTpl = 0;
+      if (M.has("trunk.templateBlocks.0.pairChannels")) {
+        while (M.has("trunk.templateBlocks." + std::to_string(daTpl) + ".pairChannels")) ++daTpl;
+      }
+      const int elidedPerPass = depth_anneal::popcount64(daMask);
+      const int midPasses = daJob ? (lastPass - daGEff) : 0;
+      const int deleted = elidedPerPass * midPasses;
+      const int dPF = daBlocks * (lastPass + 1);
+      const int dTrunk = (daBlocks + daMsa + daTpl) * (lastPass + 1);
+      depth_anneal::TRACK = depthAnneal.track;
+      depth_anneal::TIMING = false;
+      depth_anneal::LAST_PF_MS = -1.0;
+      printf("depth_anneal: track=%s spec=%s elided=%d/%d protected=%d(%s) g_eff=%d passes=%d..%d "
+             "deleted_pf=%d/%d (%.2f%%) deleted_trunk=%d/%d (%.2f%%) msa=%d tpl=%d active=%d\n",
+             depthAnneal.track == depth_anneal::Track::Both ? "both" : "pair",
+             depthAnneal.spec.c_str(), elidedPerPass, daBlocks, (int)daProtected, daProtReason.c_str(),
+             daGEff, daJob ? 1 : -1, daJob ? (lastPass - daGEff) : -1,
+             deleted, dPF, dPF ? (100.0 * deleted / dPF) : 0.0,
+             deleted, dTrunk, dTrunk ? (100.0 * deleted / dTrunk) : 0.0,
+             daMsa, daTpl, (int)daJob);
+      fflush(stdout);
+    }
+    depth_anneal::ELIDE = 0ull;
     for (int pass = 0; pass <= lastPass; ++pass) {
+      if (depthAnneal.on) {
+        const uint64_t wantDa = (daJob && pass >= 1 && pass <= lastPass - daGEff) ? daMask : 0ull;
+        if (wantDa != depth_anneal::ELIDE) {
+          if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+          depth_anneal::ELIDE = wantDa;
+        }
+        depth_anneal::LAST_PF_MS = -1.0;
+        depth_anneal::TIMING = daJob && (pass == 0 || pass == 1 || pass == lastPass);
+      }
       // 🔴 THE PASS COUNTER FROM THE LOOP, NOT FROM embed(): embed() advances t.pass on the host, and a replayed graph runs
       // no host code - so from the second replay on every pass drew the CAPTURED pass's rows again (passes 4-9 of a
       // 10-pass fold all read pass 3's 1,280 rows). Every fold that recycles through the graph (>= 7 recycles or >= 200
@@ -2367,7 +2432,7 @@ static int foldMain(int argc, char** argv) {
 #endif
         if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
         recycledEagerly = true;
-        afterPass(pass); if (converged(pass)) break; continue;
+        if (daJob && depth_anneal::LAST_PF_MS >= 0.0 && (pass == 0 || pass == 1 || pass == lastPass)) { printf("depth_anneal_timing: pass=%d elide=%d pf_ms=%.3f\n", pass, depth_anneal::ELIDE ? 1 : 0, depth_anneal::LAST_PF_MS); fflush(stdout); } afterPass(pass); if (converged(pass)) break; continue;
       }
       TRI_PROD8.beginPass(pass, fast && t.C == 128 && (prod8Tokens(t.n) || (t.n > 384 && t.n <= 400)) && lastPass > 0);
       // (capturing and instantiating costs ~15 ms and a replayed pass saves ~2 ms at 68 tokens, more
@@ -2398,10 +2463,11 @@ static int foldMain(int argc, char** argv) {
           // the launches that queue them, so three eager passes leave the GPU enough queued work to hide the capture and
           // instantiation below - ~8 ms of host time that left the GPU idle after one. OpenBind-0 on an H100 at 200
           // tokens: trunk 119.4 -> 116.7 ms, same bytes; from ~300 tokens one pass already hides it)
+          (daJob && ((pass == 1 && !trunkGraph) || (pass > lastPass - daGEff))) ||
           (!trunkGraph && pass < 3 && lastPass >= 7 && t.n >= 192 && t.n < 256) ||
           (!trunkGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         SCRATCH_ASKED.clear();
-        recyclePass(); recycledEagerly = true; afterPass(pass); if (converged(pass)) break; continue;
+        recyclePass(); recycledEagerly = true; if (daJob && depth_anneal::LAST_PF_MS >= 0.0 && (pass == 0 || pass == 1 || pass == lastPass)) { printf("depth_anneal_timing: pass=%d elide=%d pf_ms=%.3f\n", pass, depth_anneal::ELIDE ? 1 : 0, depth_anneal::LAST_PF_MS); fflush(stdout); } afterPass(pass); if (converged(pass)) break; continue;
       }
       if (!trunkGraph) {
 #if LF_GLU256_80
@@ -2414,12 +2480,12 @@ static int foldMain(int argc, char** argv) {
         if (made == cudaErrorMemoryAllocation && !shardGraph) {     // (room for the pass's buffers, but not for its graph too)
           cudaGetLastError(); trunkGraph = nullptr; graphRefused = true;
           t.pass = pass;     // (the capture advanced it, and ran nothing)
-          recyclePass(); afterPass(pass); if (converged(pass)) break; continue;
+          recyclePass(); if (daJob && depth_anneal::LAST_PF_MS >= 0.0 && (pass == 0 || pass == 1 || pass == lastPass)) { printf("depth_anneal_timing: pass=%d elide=%d pf_ms=%.3f\n", pass, depth_anneal::ELIDE ? 1 : 0, depth_anneal::LAST_PF_MS); fflush(stdout); } afterPass(pass); if (converged(pass)) break; continue;
         }
         CK(made);
       }
       CK(cudaGraphLaunch(trunkGraph, STREAM));
-      afterPass(pass); if (converged(pass)) break;
+      if (daJob && depth_anneal::LAST_PF_MS >= 0.0 && (pass == 0 || pass == 1 || pass == lastPass)) { printf("depth_anneal_timing: pass=%d elide=%d pf_ms=%.3f\n", pass, depth_anneal::ELIDE ? 1 : 0, depth_anneal::LAST_PF_MS); fflush(stdout); } afterPass(pass); if (converged(pass)) break;
     }
 #if LF_FL_SP_PASSES != 0
     fl90::SPARSE_PASS = false;
@@ -2438,6 +2504,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_MOL1_NARROW_GRAPH
     molGraph.drop();
 #endif
+    depth_anneal::ELIDE = 0ull;
+    depth_anneal::TIMING = false;
+    depth_anneal::LAST_PF_MS = -1.0;
     if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
     CK(cudaDeviceSynchronize());
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
@@ -3717,6 +3786,7 @@ static int foldMain(int argc, char** argv) {
     // though they were not there
     const int steps0 = steps, recycles0 = recycles, samples0 = samples;
     const double sigmaMax0 = SAMPLER_SIGMA_MAX, tolerance0 = recycleTolerance; const DiffusionOptions diffusion0 = diffusion;
+    const depth_anneal::Config depthAnneal0 = depthAnneal;
     const auto confidence0 = confidenceMode;
     const bool embeddings0 = saveEmbeddings, embeddingsOnly0 = embeddingsOnly, pairFp320 = pairFp32, distogram0 = saveDistogram, secondOrder0 = CHAI_SECOND_ORDER;
     const bool interEmbeddings0 = saveInterchainEmbeddings, interDistogram0 = saveInterchainDistogram;
@@ -3731,6 +3801,7 @@ static int foldMain(int argc, char** argv) {
       steps = steps0; recycles = recycles0; samples = samples0; out = "fold.pdb"; SAMPLER_SIGMA_MAX = sigmaMax0;
       MSA_DRAW = msaDraw0;
       diffusion = diffusion0; recycleTolerance = tolerance0;
+      depthAnneal = depthAnneal0;
       confidenceSeen = false; confidenceMode = confidence0;
       saveEmbeddings = embeddings0; embeddingsOnly = embeddingsOnly0; pairFp32 = pairFp320; saveDistogram = distogram0; CHAI_SECOND_ORDER = secondOrder0;
       saveInterchainEmbeddings = interEmbeddings0; saveInterchainDistogram = interDistogram0;
@@ -3756,6 +3827,11 @@ static int foldMain(int argc, char** argv) {
         else if (f == "--native-sampler") jobNativeSampler = true;
         else if (!f.compare(0, 11, "--msa-draw=")) { if (!msaDrawFlag(f.substr(11))) return 1; setMsaDraw = true; }
         else if (!f.compare(0, 20, "--recycle-tolerance=")) { if (!lf::doubleFlag("--recycle-tolerance", f.c_str() + 20, recycleTolerance, 0)) return 1; }
+        else if (!f.compare(0, 15, "--depth-anneal=")) { depthAnneal.on = true; depthAnneal.spec = f.substr(15); }
+        else if (!f.compare(0, 21, "--depth-anneal-track=")) { std::string _e; if (!depth_anneal::parseTrack(f.substr(21), depthAnneal.track, _e)) { fprintf(stderr, "%s\n", _e.c_str()); return 1; } }
+        else if (!f.compare(0, 20, "--depth-anneal-tail=")) { if (!lf::intFlag("--depth-anneal-tail", f.c_str() + 20, depthAnneal.tail, 0, 1000)) return 1; }
+        else if (!f.compare(0, 21, "--depth-anneal-iface=")) { if (!lf::intFlag("--depth-anneal-iface", f.c_str() + 21, depthAnneal.iface, 0, 1000)) return 1; }
+        else if (!f.compare(0, 19, "--depth-anneal-min=")) { if (!lf::intFlag("--depth-anneal-min", f.c_str() + 19, depthAnneal.minTokens, 1, 100000)) return 1; }
         else if (!f.compare(0, 13, "--confidence=")) {
           if (!lf::parseFoldConfidence(f.substr(13), confidenceMode, confidenceSeen)) return 1;
         }
@@ -3780,13 +3856,16 @@ static int foldMain(int argc, char** argv) {
         else if (int p = jobPrecisionFlag(f, !fast)) { if (p < 0) return 1; }   // (--f32 as the server's; common.cuh)
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --samples, --steps, "
-                          "--recycles, --seed(s), the sampler's, --frames, --defaults, --af3-defaults, --native-sampler, --msa-draw, --recycle-tolerance, --save-*, "
+                          "--recycles, --seed(s), the sampler's, --frames, --defaults, --af3-defaults, --native-sampler, --msa-draw, --recycle-tolerance, --depth-anneal*, --save-*, "
                           "--embeddings-only, --pair-precision=fp32, --load-pair-embedding, --load-single-embedding, --chai-second-order, --confidence, --affinity, "
                           "--fast-affinity); the rest are the server's, given when it starts\n", f.c_str());
           return 1;
         }
       }
       if (embeddingsOnly && !saveInterchainEmbeddings) saveEmbeddings = true;     // (as the command's above)
+      if (depthAnneal.on && !approxAllowed(2)) { fprintf(stderr, "--depth-anneal requires --approx=2\n"); return 1; }
+      if (depthAnneal.on && recycleTolerance > 0) { fprintf(stderr, "--depth-anneal cannot be combined with --recycle-tolerance\n"); return 1; }
+      if (depthAnneal.on && mg::WORLD > 1) { fprintf(stderr, "--depth-anneal requires one GPU (--gpus=1)\n"); return 1; }
       if (jobDefaults && jobModelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
       if (jobDefaults) { if (!(setR || cmdSetR)) recycles = 10; if (!(setS || cmdSetS)) samples = 5; }     // (as --af3-defaults does a cold fold)
       if (jobModelDefaults && !applyRunDefaults(family, setR || cmdSetR, setS || cmdSetS, setSteps || cmdSetSteps, recycles, samples, steps)) return 1;
@@ -3830,6 +3909,7 @@ static int foldMain(int argc, char** argv) {
         PAIR16 = TIGHT_STACK = RESIDUAL_UNTRANSPOSED = false;
         RESIDUAL_INTO = nullptr;
         F32_TF32 = savedTf32; LEVER_FLOOR = 0; DEEP_MSA_FLOOR = 0;
+        depth_anneal::ELIDE = 0ull; depth_anneal::TRACK = depth_anneal::Track::Pair; depth_anneal::TIMING = false; depth_anneal::LAST_PF_MS = -1.0;
         ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
         ATOM_S0 = ATOM_S1 = 0;
 #if LF_ATOM_ATT_E8 && defined(LF_AF3_MAIN_TU)

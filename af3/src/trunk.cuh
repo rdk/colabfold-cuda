@@ -19,6 +19,7 @@
 #include "deep_msa_plan.h"
 #include "../../cpp/featurise/chai_cyclic.h"
 #include "cyclic_period.cuh"
+#include "depth_anneal.h"
 
 // which rows a trunk pass reads (cpp/featurise/msa_draw.h, shared/af3/msa-draw.js): "slot", every fold's default -
 // AF3's fresh draw every pass (chai-1: its prefix), each chain's gaps in a drawn row then filled from that chain's own
@@ -6244,15 +6245,50 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
       singleTrackJoin();
     }
   }
+  const uint64_t daElide = sharded(t) ? 0ull : depth_anneal::ELIDE;
+  const bool daBoth = (depth_anneal::TRACK == depth_anneal::Track::Both);
+  auto daNextActive = [&](int from) {
+    int kn = from;
+    if (daElide != 0ull && daBoth) {
+      while (kn < blocks_ && ((daElide >> kn) & 1ull)) ++kn;
+    }
+    return kn;
+  };
+  const bool daTime = depth_anneal::TIMING && !capturingNow();
+  struct DaEvGuard {
+    cudaEvent_t a = nullptr, b = nullptr;
+    ~DaEvGuard() noexcept {
+      if (a) (void)cudaEventDestroy(a);
+      if (b) (void)cudaEventDestroy(b);
+    }
+  } daEv;
+  if (daTime) {
+    CK(cudaEventCreate(&daEv.a));
+    CK(cudaEventCreate(&daEv.b));
+    CK(cudaEventRecord(daEv.a, STREAM));
+  }
 #if LF_ADA384_ON
   ada384::loopStart();
   for (; k < blocks_; ++k) {
+    if (daElide != 0ull && k < 64 && ((daElide >> k) & 1ull)) {
+      if (daBoth) continue;
+      if (tin90::LNH.want) tin90::lnhStandalone();
+      singleTrackJoin();
+      TRANS_HEADS.made = false;
+      TRANS_HEADS.arm = nullptr;
+      singleTrack<T>(t.single, t.pair, t.seqMask, t.n, t.C, t.Cs,
+                     "trunk.pairformerBlocks." + std::to_string(k), nullptr);
+      continue;
+    }
+    const int kn = daNextActive(k + 1);
+    const bool daCutNext = (daElide != 0ull && !daBoth && k + 1 < blocks_ && (k + 1) < 64 && (((daElide >> (k + 1)) & 1ull) != 0ull));
 #if LF_Q8O8_16_FULL
     struct LastBlkGuard { bool prev; ~LastBlkGuard() { bytes16::LAST_BLOCK = prev; } } lastBlk{bytes16::LAST_BLOCK};
-    bytes16::LAST_BLOCK = (k + 1 == blocks_);
+    bytes16::LAST_BLOCK = (kn >= blocks_);
 #endif
-    const std::string nextB = (k + 1 < blocks_ && !sharded(t)) ? ("trunk.pairformerBlocks." + std::to_string(k + 1)) : std::string();
+    const std::string nextB = (!daCutNext && kn < blocks_ && !sharded(t)) ? ("trunk.pairformerBlocks." + std::to_string(kn)) : std::string();
     if (!nextB.empty()) ada384::NEXT_B = nextB;
+    else if (daElide != 0ull) ada384::NEXT_B.clear();
 #if LF_GT3_TIN8 || LF_ROWCOL8
     pairformerBlock<T>(t, k, nextB);
 #else
@@ -6262,18 +6298,41 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   ada384::loopStart();
 #else
   for (; k < blocks_; ++k) {
+    if (daElide != 0ull && k < 64 && ((daElide >> k) & 1ull)) {
+      if (daBoth) continue;
+      if (tin90::LNH.want) tin90::lnhStandalone();
+      singleTrackJoin();
+      TRANS_HEADS.made = false;
+      TRANS_HEADS.arm = nullptr;
+      singleTrack<T>(t.single, t.pair, t.seqMask, t.n, t.C, t.Cs,
+                     "trunk.pairformerBlocks." + std::to_string(k), nullptr);
+      continue;
+    }
+    const int kn = daNextActive(k + 1);
+    const bool daCutNext = (daElide != 0ull && !daBoth && k + 1 < blocks_ && (k + 1) < 64 && (((daElide >> (k + 1)) & 1ull) != 0ull));
 #if LF_Q8O8_16_FULL
     struct LastBlkGuard { bool prev; ~LastBlkGuard() { bytes16::LAST_BLOCK = prev; } } lastBlk{bytes16::LAST_BLOCK};
-    bytes16::LAST_BLOCK = (k + 1 == blocks_);
+    bytes16::LAST_BLOCK = (kn >= blocks_);
 #endif
 #if LF_GT3_TIN8 || LF_ROWCOL8
-    const std::string nextB = (k + 1 < blocks_ && !sharded(t)) ? ("trunk.pairformerBlocks." + std::to_string(k + 1)) : std::string();
+    const std::string nextB = (!daCutNext && kn < blocks_ && !sharded(t)) ? ("trunk.pairformerBlocks." + std::to_string(kn)) : std::string();
     pairformerBlock<T>(t, k, nextB);
 #else
     pairformerBlock<T>(t, k);
 #endif
   }
 #endif
+  if (daTime) {
+    CK(cudaEventRecord(daEv.b, STREAM));
+    CK(cudaEventSynchronize(daEv.b));
+    float pfMs = 0.f;
+    CK(cudaEventElapsedTime(&pfMs, daEv.a, daEv.b));
+    depth_anneal::LAST_PF_MS = (double)pfMs;
+    const cudaEvent_t a = daEv.a, b = daEv.b;
+    daEv.a = nullptr; daEv.b = nullptr;
+    CK(cudaEventDestroy(a));
+    CK(cudaEventDestroy(b));
+  }
 #if LF_GT3_TIN8 || LF_ROWCOL8
   gout90::FUSE_TIN8 = {};
 #endif
