@@ -58,7 +58,7 @@ __device__ __forceinline__ void mma8f_lsum(float& d0, float& d2, const uint32_t*
 #endif
 __device__ __forceinline__ uint32_t ex2h2(uint32_t u) { uint32_t r; asm("ex2.approx.f16x2 %0, %1;" : "=r"(r) : "r"(u)); return r; }
 __device__ __forceinline__ uint32_t e4m3x2(uint32_t h2) { uint16_t r; asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(r) : "r"(h2)); return r; }
-#if F8H_SM12_DEV
+#if F8H_SM12_DEV || (F8_ADA_DEV && LF_FLASH8H_ADA_OPT >= 1)
 __device__ __forceinline__ void cp16Full(uint32_t dst, const void* src) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(src) : "memory");
 }
@@ -381,6 +381,7 @@ flash8hBfwBody(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, co
   const uint8_t* const vRow0 = Vt8 + (hRow((unsigned)wgrp) * W + h * 32) * (size_t)NK;
   const uint8_t* const vRow1 = Vt8 + (hRow((unsigned)(wgrp + 4)) * W + h * 32) * (size_t)NK;
 
+#if LF_FLASH8H_ADA_OPT == 0
   auto load = [&](int j0, uint32_t S) {
     const int br0 = tid >> 3, bc = (tid & 7) * 8;
     const uint32_t bd0 = (uint32_t)(br0 * 128 + (((tid & 7) ^ (br0 & 7)) << 4));
@@ -404,6 +405,51 @@ flash8hBfwBody(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, co
     cpCommit();
   };
   load(0, su(f8hSm));
+#else
+  auto loadFull = [&](int j0, uint32_t S) {
+    const int br0 = tid >> 3, bc = (tid & 7) * 8;
+    const uint32_t bd0 = (uint32_t)(br0 * 128 + (((tid & 7) ^ (br0 & 7)) << 4));
+    const bool q0ok = (q0 + br0 < n), q1ok = (q0 + br0 + 64 < n);
+    const half* const bp = biasH + (size_t)(q0 + br0) * biasStride + bc + j0;
+    cp16A(S + bd0, q0ok ? bp : biasH, q0ok);
+    if (q0 + 64 < n) cp16A(S + bd0 + (uint32_t)(64 * 128), q1ok ? bp + (size_t)64 * biasStride : biasH, q1ok);
+
+    const int kc = tid & 1, kr = (tid >> 1) & 63, kx = warp >> 2;
+    const int vc = tid & 3, vr = (tid >> 2) & 31;
+    const uint32_t kd0 = (uint32_t)(BQ * 128 + kx * 2048 + kr * 32 + ((kc ^ ((kr >> 2) & 1)) << 4));
+    const uint32_t vd0 = (uint32_t)(BQ * 128 + RR * 2048 + kx * 2048 + vr * 64 + ((vc ^ ((vr >> 1) & 3)) << 4));
+    const uint32_t kOffB = (uint32_t)(j0 + kr) * (uint32_t)W + (uint32_t)(kc * 16);
+    const uint32_t vOffB = (uint32_t)vr * (uint32_t)NK + (uint32_t)(j0 + vc * 16);
+    cp16Full(S + kd0, kRow0 + kOffB);
+    cp16Full(S + kd0 + (uint32_t)(4 * 2048), kRow1 + kOffB);
+    cp16Full(S + vd0, vRow0 + vOffB);
+    cp16Full(S + vd0 + (uint32_t)(4 * 2048), vRow1 + vOffB);
+    cpCommit();
+  };
+  auto loadLast = [&](int j0, uint32_t S) {
+    const int br0 = tid >> 3, bc = (tid & 7) * 8;
+    const uint32_t bd0 = (uint32_t)(br0 * 128 + (((tid & 7) ^ (br0 & 7)) << 4));
+    const bool bOk = (j0 + bc < n);
+    const bool q0ok = (q0 + br0 < n) && bOk, q1ok = (q0 + br0 + 64 < n) && bOk;
+    const half* const bp = biasH + (size_t)(q0 + br0) * biasStride + bc + j0;
+    cp16A(S + bd0, q0ok ? bp : biasH, q0ok);
+    if (q0 + 64 < n) cp16A(S + bd0 + (uint32_t)(64 * 128), q1ok ? bp + (size_t)64 * biasStride : biasH, q1ok);
+
+    const int kc = tid & 1, kr = (tid >> 1) & 63, kx = warp >> 2;
+    const int vc = tid & 3, vr = (tid >> 2) & 31;
+    const uint32_t kd0 = (uint32_t)(BQ * 128 + kx * 2048 + kr * 32 + ((kc ^ ((kr >> 2) & 1)) << 4));
+    const uint32_t vd0 = (uint32_t)(BQ * 128 + RR * 2048 + kx * 2048 + vr * 64 + ((vc ^ ((vr >> 1) & 3)) << 4));
+    const bool kOk = (j0 + kr < n);
+    const uint32_t kOffB = (uint32_t)(j0 + kr) * (uint32_t)W + (uint32_t)(kc * 16);
+    const uint32_t vOffB = (uint32_t)vr * (uint32_t)NK + (uint32_t)(j0 + vc * 16);
+    cp16A(S + kd0, kOk ? kRow0 + kOffB : K8, kOk);
+    cp16A(S + kd0 + (uint32_t)(4 * 2048), kOk ? kRow1 + kOffB : K8, kOk);
+    cp16Full(S + vd0, vRow0 + vOffB);
+    cp16Full(S + vd0 + (uint32_t)(4 * 2048), vRow1 + vOffB);
+    cpCommit();
+  };
+  if (BK <= n) loadFull(0, su(f8hSm)); else loadLast(0, su(f8hSm));
+#endif
 
   uint32_t qa[MT][4], o[MT][4][2], lh[MT];
   __half2 mx[MT];
@@ -428,6 +474,7 @@ flash8hBfwBody(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, co
     }
   }
 
+#if LF_FLASH8H_ADA_OPT == 0
   for (int j0 = 0; j0 < n; j0 += BK) {
     const bool last = (j0 + BK >= n);
     const uint32_t st = (uint32_t)((j0 >> 6) & 1);
@@ -535,6 +582,161 @@ flash8hBfwBody(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, co
       asm volatile("" : "+r"(lh[m]), "+r"(o[m][0][0]), "+r"(o[m][3][1]) :: "memory");
     }
   }
+#else
+  auto doMaxRescale = [&](int m, int j0, uint32_t (&s)[NT][2]) {
+    uint32_t a = s[0][0], b2 = s[0][1];
+#pragma unroll
+    for (int nt = 1; nt < NT; ++nt) { a = maxU(a, s[nt][0]); b2 = maxU(b2, s[nt][1]); }
+    uint32_t bm = maxU(__byte_perm(a, b2, 0x5410u), __byte_perm(a, b2, 0x7632u));
+    const bool need = (j0 == 0) || (asU32(__hgt2(asH2(bm), __hadd2(mx[m], asH2(0x38003800u)))) != 0u);
+    if (__any_sync(0xFFFFFFFFu, need)) {
+      bm = maxU(bm, __shfl_xor_sync(0xFFFFFFFFu, bm, 1));
+      bm = maxU(bm, __shfl_xor_sync(0xFFFFFFFFu, bm, 2));
+      const __half2 nm = __hmax2(mx[m], asH2(bm));
+      const uint32_t sc = (j0 == 0) ? 0u : ex2h2(asU32(__hsub2(mx[m], nm)));
+      mx[m] = nm;
+      lh[m] = mulU(lh[m], sc);
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const uint32_t sr = __byte_perm(sc, sc, r ? 0x3232u : 0x1010u);
+#pragma unroll
+        for (int d = 0; d < 4; ++d) o[m][d][r] = mulU(o[m][d][r], sr);
+      }
+    }
+  };
+  auto doOvf1 = [&](int m) {
+    uint32_t om0 = o[m][0][0] & 0x7FFF7FFFu, om1 = o[m][0][1] & 0x7FFF7FFFu;
+#pragma unroll
+    for (int d = 1; d < 4; ++d) { om0 = maxU(om0, o[m][d][0] & 0x7FFF7FFFu); om1 = maxU(om1, o[m][d][1] & 0x7FFF7FFFu); }
+    const uint32_t om = maxU(__byte_perm(om0, om1, 0x5410u), __byte_perm(om0, om1, 0x7632u));
+    const uint32_t kf = asU32(__hmax2(__hgt2(asH2(lh[m]), asH2(0x60006000u)), __hgt2(asH2(om), asH2(0x70007000u))));
+    if (__any_sync(0xFFFFFFFFu, kf != 0u)) {
+      uint32_t kr = maxU(kf, __shfl_xor_sync(0xFFFFFFFFu, kf, 1));
+      kr = maxU(kr, __shfl_xor_sync(0xFFFFFFFFu, kr, 2));
+      mx[m] = __hfma2(asH2(kr), asH2(0x40004000u), mx[m]);
+      const uint32_t sc = asU32(__hfma2(asH2(kr), asH2(0xBA00BA00u), asH2(0x3C003C00u)));
+      lh[m] = mulU(lh[m], sc);
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const uint32_t sr = __byte_perm(sc, sc, r ? 0x3232u : 0x1010u);
+#pragma unroll
+        for (int d = 0; d < 4; ++d) o[m][d][r] = mulU(o[m][d][r], sr);
+      }
+    }
+  };
+  auto exp2E4x4 = [&](uint32_t s0, uint32_t s1, uint32_t hnp) -> uint32_t {
+    return e4m3x4(ex2h2(asU32(__hsub2(asH2(s0), asH2(hnp)))),
+                  ex2h2(asU32(__hsub2(asH2(s1), asH2(hnp)))));
+  };
+  auto runTile = [&](int j0, auto lastTag) {
+    constexpr bool LAST = decltype(lastTag)::value;
+    const uint32_t st = (uint32_t)((j0 >> 6) & 1);
+    const uint32_t S = su(f8hSm) + st * SB;
+    cpWait<0>(); __syncthreads();
+    if constexpr (!LAST) {
+      const uint32_t nxtS = su(f8hSm) + (st ^ 1u) * SB;
+      if (j0 + 2 * BK <= n) loadFull(j0 + BK, nxtS);
+      else                  loadLast(j0 + BK, nxtS);
+    }
+    asm volatile("" ::: "memory");
+    if (q0 + wq * 64 >= n) return;
+
+    const int liveK = n - j0;
+    const uint32_t kLane = (uint32_t)((((mi >> 1) * 8 + l7) << 5) + (((mi & 1) ^ (l7 >> 2)) << 4));
+    const uint32_t bRowOff = (uint32_t)((wq * 64 + l7 + ((lane >> 3) & 1) * 8) * 128);
+    const uint32_t Ks = S + (uint32_t)(BQ * 128 + rr * 2048) + kLane;
+    const uint32_t Vs = S + (uint32_t)(BQ * 128 + (RR + rr) * 2048);
+
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+      if (m > 0) asm volatile("" ::: "memory");
+      uint32_t s[NT][2];
+#pragma unroll
+      for (int np = 0; np < 4; ++np) {
+        const uint32_t bSw = (uint32_t)(((np * 2 + (lane >> 4)) ^ l7) << 4);
+        uint32_t r4[4];
+        ldsm4A(r4, S + bRowOff + (uint32_t)(m * 2048) + bSw);
+        s[np * 2][0] = r4[0]; s[np * 2][1] = r4[1];
+        s[np * 2 + 1][0] = r4[2]; s[np * 2 + 1][1] = r4[3];
+      }
+      uint32_t kbCur[4];
+      if constexpr (!LAST) {
+        ldsm4A(kbCur, Ks);
+      }
+#pragma unroll
+      for (int np = 0; np < 4; ++np) {
+        if constexpr (LAST) {
+          if (np * 16 >= liveK) {
+            s[np * 2][0] = s[np * 2][1] = s[np * 2 + 1][0] = s[np * 2 + 1][1] = 0xFC00FC00u;
+            continue;
+          }
+          ldsm4A(kbCur, Ks + (uint32_t)(np * 512));
+          mma8h(s[np * 2], qa[m], kbCur[0], kbCur[1]);
+          if ((np * 2 + 1) * 8 >= liveK) s[np * 2 + 1][0] = s[np * 2 + 1][1] = 0xFC00FC00u;
+          else mma8h(s[np * 2 + 1], qa[m], kbCur[2], kbCur[3]);
+        } else {
+          uint32_t kbNxt[4];
+          if (np + 1 < 4) ldsm4A(kbNxt, Ks + (uint32_t)((np + 1) * 512));
+          mma8h(s[np * 2], qa[m], kbCur[0], kbCur[1]);
+          mma8h(s[np * 2 + 1], qa[m], kbCur[2], kbCur[3]);
+          if (np + 1 < 4) { kbCur[0] = kbNxt[0]; kbCur[1] = kbNxt[1]; kbCur[2] = kbNxt[2]; kbCur[3] = kbNxt[3]; }
+        }
+      }
+      if constexpr (LAST) {
+        if (liveK < BK) {
+#pragma unroll
+          for (int nt = 0; nt < NT; ++nt) {
+            const int kk = j0 + nt * 8 + 2 * t;
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+              if (kk >= n) s[nt][r] = 0xFC00FC00u;
+              else if (kk + 1 >= n) s[nt][r] = (s[nt][r] & 0xFFFFu) | 0xFC000000u;
+            }
+          }
+        }
+      }
+      doMaxRescale(m, j0, s);
+#pragma unroll
+      for (int kt = 0; kt < 2; ++kt) {
+        if constexpr (LAST) {
+          if (kt * 32 >= liveK) continue;
+        }
+        const uint32_t bq = asU32(__hsub2(mx[m], asH2(0x40004000u)));
+        const uint32_t hn0 = __byte_perm(bq, bq, 0x1010u), hn1 = __byte_perm(bq, bq, 0x3232u);
+        uint32_t pa[4];
+#pragma unroll
+        for (int x = 0; x < 4; ++x) {
+          if constexpr (LAST) {
+            pa[x] = ((kt * 4 + (x & 2)) * 8 >= liveK)
+                        ? 0u
+                        : exp2E4x4(s[kt * 4 + (x & 2)][x & 1], s[kt * 4 + (x & 2) + 1][x & 1], (x & 1) ? hn1 : hn0);
+          } else {
+            pa[x] = exp2E4x4(s[kt * 4 + (x & 2)][x & 1], s[kt * 4 + (x & 2) + 1][x & 1], (x & 1) ? hn1 : hn0);
+          }
+        }
+        uint32_t vb0[4], vb1[4];
+        const int r0v = (mi >> 1) * 8 + l7, cV = kt * 2 + (mi & 1);
+        const int r1v = 16 + r0v;
+        ldsm4A(vb0, Vs + (uint32_t)(r0v * BK + ((cV ^ ((r0v >> 1) & 3)) << 4)));
+        mma8h_lsum(lh[m], pa);
+        ldsm4A(vb1, Vs + (uint32_t)(r1v * BK + ((cV ^ ((r1v >> 1) & 3)) << 4)));
+        mma8h(o[m][0], pa, vb0[0], vb0[1]);
+        mma8h(o[m][1], pa, vb0[2], vb0[3]);
+        mma8h(o[m][2], pa, vb1[0], vb1[1]);
+        mma8h(o[m][3], pa, vb1[2], vb1[3]);
+      }
+      if constexpr (!LAST) {
+        doOvf1(m);
+      }
+      asm volatile("" : "+r"(lh[m]), "+r"(o[m][0][0]), "+r"(o[m][3][1]) :: "memory");
+    }
+  };
+  {
+    int j0 = 0;
+    for (; j0 + BK < n; j0 += BK) runTile(j0, std::false_type{});
+    runTile(j0, std::true_type{});
+  }
+#endif
 
   __syncthreads();
   uint32_t tidE;

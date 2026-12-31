@@ -10,6 +10,12 @@
 #ifndef LF_FLASH8_ADA_BFW
 #define LF_FLASH8_ADA_BFW 1
 #endif
+#ifndef LF_FLASH8H_ADA_OPT
+#define LF_FLASH8H_ADA_OPT 0
+#endif
+#if LF_FLASH8H_ADA_OPT < 0 || LF_FLASH8H_ADA_OPT > 1
+#error "LF_FLASH8H_ADA_OPT must be 0 or 1"
+#endif
 #ifndef LF_FLASH8_ADA_BFW_SMS
 #define LF_FLASH8_ADA_BFW_SMS 128      // (RTX 4090 128 SMs / 72 MB L2 timed; <128 SMs still to be timed)
 #endif
