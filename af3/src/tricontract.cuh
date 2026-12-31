@@ -1,6 +1,7 @@
 // The triangle multiplication's bf16 contraction (af3's pair track and ESMFold2's 256-channel one)
 #pragma once
 #include "common.cuh"
+#include "liveplanes.cuh"
 #include "tc8_90.cuh"
 #include "ctr16pp.cuh"
 #include "ctr400s.cuh"
@@ -844,14 +845,14 @@ inline bool triProd8Takes(int np, int ldA, size_t csA, int ldC, size_t csC, int 
 }
 #endif
 inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0, int prodLim = -1) {
-#if LF_MX8TRI_LIVE_SM12
+#if LF_MX8TRI_LIVE_SM12 || LF_TRI_LIVE_PROD_SM89
   const int batch = (prodLim >= 0 && prodLim < C) ? prodLim : C;
 #else
   (void)prodLim;
   const int batch = C;
 #endif
   if (!fp8) {
-#if LF_MX8TRI_LIVE_SM12
+#if LF_MX8TRI_LIVE_SM12 || LF_TRI_LIVE_PROD_SM89
     if (batch <= 0) return;
 #endif
     const auto* x = (const __nv_bfloat16*)a; const auto* y = (const __nv_bfloat16*)b;
@@ -863,7 +864,7 @@ inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int 
     return;
   }
   if (!capturingNow()) fp8LtHold();
-#if LF_MX8TRI_LIVE_SM12
+#if LF_MX8TRI_LIVE_SM12 || LF_TRI_LIVE_PROD_SM89
 #if LF_MX8TRI12 && defined(LF_AF3_MAIN_TU)
   mx8tri12::warm();
 #endif
@@ -879,7 +880,7 @@ inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int 
   }
 #endif
 #if LF_MX8TRI12 && defined(LF_AF3_MAIN_TU)
-#if !LF_MX8TRI_LIVE_SM12
+#if !(LF_MX8TRI_LIVE_SM12 || LF_TRI_LIVE_PROD_SM89)
   mx8tri12::warm();
 #endif
   if (mx8tri12::launch(np, ldA, csA, ldC, csC, batch, alpha, a, b, p, STREAM)) {

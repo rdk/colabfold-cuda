@@ -2824,9 +2824,17 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           // (in t2's own buffer, which is twice the bytes an e4m3 gate wants: no second allocation, and the next call's
           // f16 path finds it at its own size)
           const int K = live::planes(pre, C);
+#if LF_MX8TRI_LIVE_SM12 || LF_TRI_LIVE_PROD_SM89
+          const int rawProd = (CC >= 256 && C == CC && K < C && (
 #if LF_MX8TRI_LIVE_SM12
-          const int rawProd = (CC >= 256 && C == CC && K < C && (ccOf() == 120 || ccOf() == 121))
-                                  ? live::products(pre, C) : K;
+                                  ccOf() == 120 || ccOf() == 121
+#if LF_TRI_LIVE_PROD_SM89
+                                  || ccOf() == 89
+#endif
+#else
+                                  ccOf() == 89
+#endif
+                                  )) ? live::products(pre, C) : K;
           const int prodLim = (rawProd >= 0 && rawProd < K) ? rawProd : K;
 #else
           const int prodLim = K;
@@ -2946,10 +2954,33 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             }
           }
 #endif
+#if LF_TRI_LIVE_PROD_SM89
+          int inPlanes89 = inputPlanes;
+          if constexpr (CC == 320 || CC == 384 || CC == 448 || CC == 512) {
+            if (ccOf() == 89 && !inPlanes89 && prodLim > 0 && ((prodLim + 31) & ~31) < K
+#if defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && LF_DDE_PROJ_SM89
+                && !(CC == ddeproj89::C && ddeproj89::eligible(pre, n))
+#endif
+                )
+              inPlanes89 = (prodLim + 31) & ~31;
+          }
+          if (needInput && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                             pre, a8, b8, t2, n, np8, cs8, !outgoing, inPlanes89)) {
+#else
           if (needInput && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                              pre, a8, b8, t2, n, np8, cs8, !outgoing, inputPlanes)) {
+#endif
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
-            RectMap rmIn = rm; if (K < C) rmIn.ab1 = K / 8;
+            RectMap rmIn = rm;
+            if (K < C) {
+#if LF_TRI_LIVE_PROD_SM89
+              rmIn.ab1 = (ccOf() == 89 && prodLim < K)
+                             ? (t2 ? ((prodLim + 7) / 8) : std::max(1, (prodLim + 7) / 8))
+                             : (K / 8);
+#else
+              rmIn.ab1 = K / 8;
+#endif
+            }
             wideWarps<CC>(C, [&](auto warps) {
               constexpr int WI = decltype(warps)::value;
               WITH_PAIR_T(
