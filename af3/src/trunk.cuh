@@ -5674,6 +5674,112 @@ __global__ void distogramChangeK(const float* logits, float* prev, double* acc, 
 ;
 #endif
 // this pass's change in angstroms (pass 0: none, -1), the pair's distogram computed again
+#ifndef LF_ALGO_RECYCLE_TOL_V2
+#define LF_ALGO_RECYCLE_TOL_V2 0
+#endif
+#if LF_ALGO_RECYCLE_TOL_V2 != 0 && LF_ALGO_RECYCLE_TOL_V2 != 1
+#error "LF_ALGO_RECYCLE_TOL_V2 must be 0 or 1"
+#endif
+#if LF_ALGO_RECYCLE_TOL_V2
+// Pure float32/double, arch-neutral pairMask-masked global + <12 A interchain/ligand-pocket distogram delta.
+__global__ void distogramChangeV2K(const float* __restrict__ logits, float* __restrict__ prev,
+                                   const float* __restrict__ pairMask, const int* __restrict__ asymId,
+                                   const int* __restrict__ isLigand,
+                                   double* __restrict__ acc, unsigned long long* __restrict__ cnt,
+                                   int n, int bins, bool first)
+#if LF_OWN(0)
+{
+  size_t pairs = (size_t)n * n;
+  size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  double gSq = 0.0, iSq = 0.0;
+  unsigned long long gN = 0, iN = 0, nf = 0;
+  if (ij < pairs) {
+    bool valid = !pairMask || pairMask[ij] > 0.f;
+    if (valid) {
+      const float* l = logits + ij * bins;
+      const bool dde = bins == 96;
+      const float fb = dde ? 2.25f : 2.3125f, lb = dde ? 25.75f : 21.6875f;
+      float mx = -INFINITY;
+      bool bad = false;
+      for (int b = 0; b < bins; ++b) {
+        float v = l[b];
+        if (!isfinite(v)) bad = true;
+        mx = fmaxf(mx, v);
+      }
+      float total = 0.f, weighted = 0.f;
+      if (!bad && isfinite(mx)) {
+        for (int b = 0; b < bins; ++b) {
+          float centre = b == 0 ? fb : b == bins - 1 ? lb : fb + (lb - fb) * (b - 0.5f) / (bins - 2);
+          float p = expf(l[b] - mx); total += p; weighted += p * centre;
+        }
+      }
+      float d = (!bad && isfinite(mx) && total > 0.f && isfinite(total) && isfinite(weighted)) ? (weighted / total) : NAN;
+      if (!isfinite(d)) {
+        nf = 1;
+      } else if (!first) {
+        float p0 = prev[ij];
+        if (!isfinite(p0)) {
+          nf = 1;
+        } else {
+          float dd = d - p0;
+          double d2 = (double)dd * (double)dd;
+          gSq = d2; gN = 1;
+          int i = (int)(ij / n), j = (int)(ij - (size_t)i * n);
+          bool diffChain = asymId && (asymId[i] != asymId[j]);
+          bool lig = isLigand && (isLigand[i] != 0 || isLigand[j] != 0);
+          if ((diffChain || lig) && (d < 12.0f || p0 < 12.0f)) {
+            iSq = d2; iN = 1;
+          }
+        }
+      }
+      prev[ij] = d;
+    }
+  }
+  for (int o = 16; o; o >>= 1) {
+    gSq += __shfl_xor_sync(~0u, gSq, o);
+    iSq += __shfl_xor_sync(~0u, iSq, o);
+    gN  += __shfl_xor_sync(~0u, gN, o);
+    iN  += __shfl_xor_sync(~0u, iN, o);
+    nf  += __shfl_xor_sync(~0u, nf, o);
+  }
+  if ((threadIdx.x & 31) == 0) {
+    if (gSq > 0.0) atomicAdd(&acc[0], gSq);
+    if (iSq > 0.0) atomicAdd(&acc[1], iSq);
+    if (gN > 0) atomicAdd(&cnt[0], gN);
+    if (iN > 0) atomicAdd(&cnt[1], iN);
+    if (nf > 0) atomicAdd(&cnt[2], nf);
+  }
+}
+#else
+;
+#endif
+
+inline void distogramChangeV2(Trunk& t, bool first, double& gRms, double& iRms, unsigned long long& iPairs) {
+  int bins = (int)M.meta("trunk.distogram.bins");
+  size_t pairs = t.n > 0 ? (size_t)t.n * (size_t)t.n : 0;
+  if (t.n <= 0 || pairs == 0 || bins <= 2) { gRms = INFINITY; iRms = INFINITY; iPairs = 0; return; }
+  float* logits = scratch<float>("disto.logits", pairs * bins);
+  distogram(t, logits);
+  float* prev = scratch<float>("disto.expected", pairs);
+  double* acc = scratch<double>("disto.change2", 2);
+  unsigned long long* cnt = scratch<unsigned long long>("disto.cnt2", 3);
+  CK(cudaMemsetAsync(acc, 0, 2 * sizeof(double), STREAM));
+  CK(cudaMemsetAsync(cnt, 0, 3 * sizeof(unsigned long long), STREAM));
+  const int* asym = (M.has("batch.features.asymId") && M.len("batch.features.asymId") >= (size_t)t.n) ? Idev("batch.features.asymId") : nullptr;
+  const int* lig = (M.has("batch.isLigand") && M.len("batch.isLigand") >= (size_t)t.n) ? Idev("batch.isLigand") : nullptr;
+  distogramChangeV2K<<<blocks(pairs), 256, 0, STREAM>>>(logits, prev, t.pairMask, asym, lig, acc, cnt, t.n, bins, first);
+  double hAcc[2] = {0.0, 0.0};
+  unsigned long long hCnt[3] = {0, 0, 0};
+  CK(cudaMemcpyAsync(hAcc, acc, 2 * sizeof(double), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaMemcpyAsync(hCnt, cnt, 3 * sizeof(unsigned long long), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  if (first) { gRms = -1.0; iRms = -1.0; iPairs = 0; return; }
+  if (hCnt[2] > 0 || hCnt[0] == 0) { gRms = INFINITY; iRms = INFINITY; iPairs = hCnt[1]; return; }
+  gRms = std::sqrt(hAcc[0] / (double)hCnt[0]);
+  iPairs = hCnt[1];
+  iRms = hCnt[1] > 0 ? std::sqrt(hAcc[1] / (double)hCnt[1]) : 0.0;
+}
+#endif
 inline double distogramChange(Trunk& t, int pass) {
   int bins = (int)M.meta("trunk.distogram.bins");
   size_t pairs = (size_t)t.n * t.n;

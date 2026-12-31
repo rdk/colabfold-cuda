@@ -235,6 +235,10 @@ static int foldMain(int argc, char** argv) {
   // The dialect sets the per-pass limit (Boltz-2 permits 16,384 rows). The input can ask for fewer.
   int msaCap = 1024;            // (a family's own where its dialect says: msaDepth, set once the input is read)
   bool fast = false, profile = false; int steps = 200, recycles = 3, samples = 1; double recycleTolerance = 0;   // 3 recycles: the page's default
+#if LF_ALGO_RECYCLE_TOL_V2
+  double tolV2Global = 0.0, tolV2Iface = 0.0;
+  int tolV2MinPass = 5, tolV2Polish = 1;
+#endif
   DiffusionOptions diffusion;     // --schedule=geometric, --update=exponential, --no-churn (sampler.cuh)
   // --af3-defaults: AlphaFold 3's own run_alphafold.py settings - 10 recycles (11 trunk passes) and
   // 5 diffusion samples - where the command does not set them; the plain defaults are the page's
@@ -270,6 +274,12 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--recycles=", 11)) { if (!lf::intFlag("--recycles", argv[i] + 11, recycles, 0, 1000)) return 1; }
     else if (!strncmp(argv[i], "--memory=", 9)) { if (!lf::doubleFlag("--memory", argv[i] + 9, memoryGB, 0)) return 1; }   // GB this process may hold (common.cuh, memBudget)
     else if (!strncmp(argv[i], "--recycle-tolerance=", 20)) { if (!lf::doubleFlag("--recycle-tolerance", argv[i] + 20, recycleTolerance, 0)) return 1; }   // angstroms; 0 off
+#if LF_ALGO_RECYCLE_TOL_V2
+    else if (!strncmp(argv[i], "--recycle-tol-v2=", 17)) { if (!lf::doubleFlag("--recycle-tol-v2", argv[i] + 17, tolV2Global, 0)) return 1; }
+    else if (!strncmp(argv[i], "--recycle-iface-tol=", 20)) { if (!lf::doubleFlag("--recycle-iface-tol", argv[i] + 20, tolV2Iface, 0)) return 1; }
+    else if (!strncmp(argv[i], "--recycle-min-pass=", 19)) { if (!lf::intFlag("--recycle-min-pass", argv[i] + 19, tolV2MinPass, 3, 1000)) return 1; }
+    else if (!strncmp(argv[i], "--recycle-polish=", 17)) { if (!lf::intFlag("--recycle-polish", argv[i] + 17, tolV2Polish, 0, 1)) return 1; }
+#endif
     else if (!strncmp(argv[i], "--samples=", 10)) { if (!samplesFlag(argv[i] + 10, samples)) return 1; }
     else if (!strcmp(argv[i], "--af3-defaults")) af3Defaults = true;
     else if (!strcmp(argv[i], "--defaults")) modelDefaults = true;   // the model's own package's (nativeRunSettings)
@@ -318,6 +328,17 @@ static int foldMain(int argc, char** argv) {
 #endif
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }     // (as af2 and ef2 refuse one)
   }
+#if LF_ALGO_RECYCLE_TOL_V2
+  if (!std::isfinite(tolV2Global) || !std::isfinite(tolV2Iface)) {
+    fprintf(stderr, "--recycle-tol-v2 and --recycle-iface-tol must be finite\n"); return 1;
+  }
+  if (tolV2Global > 0.0 && recycleTolerance > 0.0) {
+    fprintf(stderr, "cannot combine --recycle-tol-v2 and --recycle-tolerance\n"); return 1;
+  }
+  if (tolV2Global == 0.0 && tolV2Iface > 0.0) {
+    fprintf(stderr, "--recycle-iface-tol requires --recycle-tol-v2 > 0\n"); return 1;
+  }
+#endif
   // --embeddings-only writes the whole arrays, unless the command asked for the pair's inter-chain blocks instead
   if (embeddingsOnly && !saveInterchainEmbeddings) saveEmbeddings = true;
   if ((confidenceMode != lf::ConfidenceMode::Full && embeddingsOnly) ||
@@ -1726,7 +1747,11 @@ static int foldMain(int argc, char** argv) {
     else if (sh::ON) {
       // phase 2: the pair sharded by rows (makeTrunk gave each rank its slab); the trunk on slabs, its pair gathered
       // onto rank 0 after the last pass
+#if LF_ALGO_RECYCLE_TOL_V2
+      if (!framesDir.empty() || recycleTolerance > 0 || tolV2Global > 0) { fprintf(stderr, "a sharded pair: no --frames, --recycle-tolerance or --recycle-tol-v2 yet\n"); return 1; }
+#else
       if (!framesDir.empty() || recycleTolerance > 0) { fprintf(stderr, "a sharded pair: no --frames or --recycle-tolerance yet\n"); return 1; }
+#endif
       printf("trunk: the pair sharded over %d GPUs, %d rows here\n", mg::WORLD, t.shardRows);
     } else {
     const size_t pc = (size_t)t.n * t.n * t.C;
@@ -1912,7 +1937,54 @@ static int foldMain(int argc, char** argv) {
     // dips under 0.5 A and then moves 1.09 A); off (0) by default, as on the page
     std::vector<double> changes;
     int passesRun = lastPass + 1;
+#if LF_ALGO_RECYCLE_TOL_V2
+    const bool tolV2Active = tolV2Global > 0.0 && !sharded(t);
+    const double effIfaceTol = tolV2Iface > 0.0 ? tolV2Iface : tolV2Global;
+    bool tolV2PolishNow = false, tolV2SawSparse = false;
+    std::vector<double> v2G, v2I;
+    std::vector<unsigned long long> v2IP;
+#endif
     auto converged = [&](int pass) {
+#if LF_ALGO_RECYCLE_TOL_V2
+      if (tolV2Active) {
+        if (tolV2PolishNow) {
+          passesRun = pass + 1;
+          printf("[recycle-v2] polish_done pass=%d saved=%d\n", passesRun, (lastPass + 1) - passesRun);
+          return true;
+        }
+        const int seedPass = std::max(0, tolV2MinPass - 3);
+        if (pass < seedPass || pass == lastPass) return false;
+        double gR = 0.0, iR = 0.0; unsigned long long iP = 0;
+        distogramChangeV2(t, pass == seedPass, gR, iR, iP);
+        if (pass == seedPass) {
+          printf("[recycle-v2] pass=%d seed=1\n", pass + 1);
+          return false;
+        }
+        v2G.push_back(gR); v2I.push_back(iR); v2IP.push_back(iP);
+        size_t k = v2G.size();
+        bool hit = false;
+        if ((pass + 1 >= tolV2MinPass) && k >= 2) {
+          bool gOk = std::isfinite(v2G[k - 1]) && std::isfinite(v2G[k - 2]) &&
+                     v2G[k - 1] < tolV2Global && v2G[k - 2] < tolV2Global;
+          bool iOk = (v2IP[k - 1] == 0 && v2IP[k - 2] == 0) ||
+                     (v2IP[k - 1] > 0 && v2IP[k - 2] > 0 &&
+                      std::isfinite(v2I[k - 1]) && std::isfinite(v2I[k - 2]) &&
+                      v2I[k - 1] < effIfaceTol && v2I[k - 2] < effIfaceTol);
+          hit = gOk && iOk;
+        }
+        printf("[recycle-v2] pass=%d global=%.4f iface=%.4f iface_pairs=%llu hit=%d saw_sparse=%d\n",
+               pass + 1, gR, iR, iP, (int)hit, (int)tolV2SawSparse);
+        if (!hit) return false;
+        if (tolV2Polish && tolV2SawSparse && pass + 1 <= lastPass) {
+          tolV2PolishNow = true;
+          printf("[recycle-v2] triggering dense polish on pass=%d\n", pass + 2);
+          return false;
+        }
+        passesRun = pass + 1;
+        printf("[recycle-v2] converged pass=%d saved=%d (no_polish)\n", passesRun, (lastPass + 1) - passesRun);
+        return true;
+      }
+#endif
       if (recycleTolerance <= 0 || pass == lastPass) return false;
       double c = distogramChange(t, pass);
       changes.push_back(c);
@@ -2522,7 +2594,14 @@ static int foldMain(int argc, char** argv) {
 #if LF_SPARSE_GRID80_D64
       if (sparsegrid80_d64::ON) {
         if (pass == 0) (void)sparsegrid80_d64::prepareCfg(STREAM);
+#if LF_ALGO_RECYCLE_TOL_V2
+        const bool sg80Dense = (pass == lastPass) || tolV2PolishNow;
+        if (tolV2PolishNow && trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+        if (!sg80Dense) tolV2SawSparse = true;
+        sparsegrid80_d64::setPassConfig(sg80Dense, STREAM);
+#else
         sparsegrid80_d64::setPassConfig(pass == lastPass, STREAM);
+#endif
       }
 #endif
 #if LF_PAIR_MLA && LF_PAIR_MLA_LATE && defined(LF_AF3_MAIN_TU)
@@ -2539,7 +2618,11 @@ static int foldMain(int argc, char** argv) {
         fl90::sp128::meta().resetBias();
       }
       const bool sp128PassOn = sp128Job && (pass == 0 || fl90::sp128::meta().used);
-      const bool sp128Want = sp128PassOn && pass < fl90::sp128::sp128PassLimit(flSpLimit);
+      const bool sp128Want = sp128PassOn && pass < fl90::sp128::sp128PassLimit(flSpLimit)
+#if LF_ALGO_RECYCLE_TOL_V2
+          && !tolV2PolishNow
+#endif
+          ;
       // An independent sparse path can keep SPARSE_PASS true across this transition.
       // Never replay a graph that captured the other mask policy.
       if (sp128Want != fl90::sp128::meta().passActive) {
@@ -2586,18 +2669,39 @@ static int foldMain(int argc, char** argv) {
                             lfmath::allowApprox() && (pass < flSpLimit);
 #endif
 #endif
+#if LF_ALGO_RECYCLE_TOL_V2
+      const bool effWantFlSp = wantFlSp && !tolV2PolishNow;
+#else
+      const bool effWantFlSp = wantFlSp;
+#endif
 #if LF_FL_SP_QK
       // SPARSE_PASS stays false during QK selection, so neither fused writer emits SEER metadata.
       if (qkJob) {
+#if LF_ALGO_RECYCLE_TOL_V2
+        if ((pass == flSpLimit || tolV2PolishNow) && trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+#else
         if (pass == flSpLimit && trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
-        fl90::SPARSE_QK_PASS = pass < flSpLimit;
+#endif
+        fl90::SPARSE_QK_PASS = pass < flSpLimit
+#if LF_ALGO_RECYCLE_TOL_V2
+            && !tolV2PolishNow
+#endif
+            ;
+#if LF_ALGO_RECYCLE_TOL_V2
+        if (fl90::SPARSE_QK_PASS) tolV2SawSparse = true;
+#endif
       } else
 #endif
-      if (pass == 0) {
-        fl90::SPARSE_PASS = wantFlSp;
-      } else if (wantFlSp != fl90::SPARSE_PASS) {
-        if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
-        fl90::SPARSE_PASS = wantFlSp;
+      {
+#if LF_ALGO_RECYCLE_TOL_V2
+        if (effWantFlSp) tolV2SawSparse = true;
+#endif
+        if (pass == 0) {
+          fl90::SPARSE_PASS = effWantFlSp;
+        } else if (effWantFlSp != fl90::SPARSE_PASS) {
+          if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+          fl90::SPARSE_PASS = effWantFlSp;
+        }
       }
 #if LF_FL16_SEER_ADAPT != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
       fl90::SP_PASS = pass;
@@ -2611,7 +2715,14 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_SEER_SM89
       {
-        const bool wantSm89Sp = seerSm89Job && pass < lastPass;
+        const bool wantSm89Sp = seerSm89Job && pass < lastPass
+#if LF_ALGO_RECYCLE_TOL_V2
+            && !tolV2PolishNow
+#endif
+            ;
+#if LF_ALGO_RECYCLE_TOL_V2
+        if (wantSm89Sp) tolV2SawSparse = true;
+#endif
         if (pass == 0) {
           seer_sm89::SPARSE_PASS = wantSm89Sp;
         } else if (wantSm89Sp != seer_sm89::SPARSE_PASS) {
@@ -2623,12 +2734,25 @@ static int foldMain(int argc, char** argv) {
 #if LF_TRI_QUAD
       if (triquad::ST.foldOn) {
         // Keep lastPass 100% dense: split graph before lastPass.
+#if LF_ALGO_RECYCLE_TOL_V2
+        if ((pass == lastPass || tolV2PolishNow) && trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+        triquad::beginPass(tolV2PolishNow ? lastPass : pass, lastPass);
+        if (!tolV2PolishNow && pass < lastPass) tolV2SawSparse = true;
+#else
         if (pass == lastPass && trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
         triquad::beginPass(pass, lastPass);
+#endif
       }
 #endif
 #if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
-      const bool wantFlashD16Sp = flashD16SpJob && (pass < flashD16SpLimit);
+      const bool wantFlashD16Sp = flashD16SpJob && (pass < flashD16SpLimit)
+#if LF_ALGO_RECYCLE_TOL_V2
+          && !tolV2PolishNow
+#endif
+          ;
+#if LF_ALGO_RECYCLE_TOL_V2
+      if (wantFlashD16Sp) tolV2SawSparse = true;
+#endif
       if (pass == 0) {
         flash_d16_sp::STATE.passActive = wantFlashD16Sp;
       } else if (wantFlashD16Sp != flash_d16_sp::STATE.passActive) {
@@ -2662,6 +2786,9 @@ static int foldMain(int argc, char** argv) {
       const bool shardGraph = sharded(t);
       // (nor protenix's: its MSA's row count and its dropout's key change pass to pass, which a replayed graph would fix)
       if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
+#if LF_ALGO_RECYCLE_TOL_V2
+          tolV2PolishNow ||
+#endif
 #if LF_FL_SP_QK && LF_FL_SP_PASSES != 0
           (qkJob && !trunkGraph && pass == lastPass) ||
 #endif
@@ -4180,6 +4307,10 @@ static int foldMain(int argc, char** argv) {
     // though they were not there
     const int steps0 = steps, recycles0 = recycles, samples0 = samples;
     const double sigmaMax0 = SAMPLER_SIGMA_MAX, tolerance0 = recycleTolerance; const DiffusionOptions diffusion0 = diffusion;
+#if LF_ALGO_RECYCLE_TOL_V2
+    const double tolV2Global0 = tolV2Global, tolV2Iface0 = tolV2Iface;
+    const int tolV2MinPass0 = tolV2MinPass, tolV2Polish0 = tolV2Polish;
+#endif
     const auto confidence0 = confidenceMode;
     const bool embeddings0 = saveEmbeddings, embeddingsOnly0 = embeddingsOnly, pairFp320 = pairFp32, distogram0 = saveDistogram, secondOrder0 = CHAI_SECOND_ORDER;
     const bool interEmbeddings0 = saveInterchainEmbeddings, interDistogram0 = saveInterchainDistogram;
@@ -4194,6 +4325,10 @@ static int foldMain(int argc, char** argv) {
       steps = steps0; recycles = recycles0; samples = samples0; out = "fold.pdb"; SAMPLER_SIGMA_MAX = sigmaMax0;
       MSA_DRAW = msaDraw0;
       diffusion = diffusion0; recycleTolerance = tolerance0;
+#if LF_ALGO_RECYCLE_TOL_V2
+      tolV2Global = tolV2Global0; tolV2Iface = tolV2Iface0;
+      tolV2MinPass = tolV2MinPass0; tolV2Polish = tolV2Polish0;
+#endif
       confidenceSeen = false; confidenceMode = confidence0;
       saveEmbeddings = embeddings0; embeddingsOnly = embeddingsOnly0; pairFp32 = pairFp320; saveDistogram = distogram0; CHAI_SECOND_ORDER = secondOrder0;
       saveInterchainEmbeddings = interEmbeddings0; saveInterchainDistogram = interDistogram0;
@@ -4219,6 +4354,12 @@ static int foldMain(int argc, char** argv) {
         else if (f == "--native-sampler") jobNativeSampler = true;
         else if (!f.compare(0, 11, "--msa-draw=")) { if (!msaDrawFlag(f.substr(11))) return 1; setMsaDraw = true; }
         else if (!f.compare(0, 20, "--recycle-tolerance=")) { if (!lf::doubleFlag("--recycle-tolerance", f.c_str() + 20, recycleTolerance, 0)) return 1; }
+#if LF_ALGO_RECYCLE_TOL_V2
+        else if (!f.compare(0, 17, "--recycle-tol-v2=")) { if (!lf::doubleFlag("--recycle-tol-v2", f.c_str() + 17, tolV2Global, 0)) return 1; }
+        else if (!f.compare(0, 20, "--recycle-iface-tol=")) { if (!lf::doubleFlag("--recycle-iface-tol", f.c_str() + 20, tolV2Iface, 0)) return 1; }
+        else if (!f.compare(0, 19, "--recycle-min-pass=")) { if (!lf::intFlag("--recycle-min-pass", f.c_str() + 19, tolV2MinPass, 3, 1000)) return 1; }
+        else if (!f.compare(0, 17, "--recycle-polish=")) { if (!lf::intFlag("--recycle-polish", f.c_str() + 17, tolV2Polish, 0, 1)) return 1; }
+#endif
         else if (!f.compare(0, 13, "--confidence=")) {
           if (!lf::parseFoldConfidence(f.substr(13), confidenceMode, confidenceSeen)) return 1;
         }
@@ -4249,6 +4390,17 @@ static int foldMain(int argc, char** argv) {
           return 1;
         }
       }
+#if LF_ALGO_RECYCLE_TOL_V2
+      if (!std::isfinite(tolV2Global) || !std::isfinite(tolV2Iface)) {
+        fprintf(stderr, "--recycle-tol-v2 and --recycle-iface-tol must be finite\n"); return 1;
+      }
+      if (tolV2Global > 0.0 && recycleTolerance > 0.0) {
+        fprintf(stderr, "cannot combine --recycle-tol-v2 and --recycle-tolerance\n"); return 1;
+      }
+      if (tolV2Global == 0.0 && tolV2Iface > 0.0) {
+        fprintf(stderr, "--recycle-iface-tol requires --recycle-tol-v2 > 0\n"); return 1;
+      }
+#endif
       if (embeddingsOnly && !saveInterchainEmbeddings) saveEmbeddings = true;     // (as the command's above)
       if (jobDefaults && jobModelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
       if (jobDefaults) { if (!(setR || cmdSetR)) recycles = 10; if (!(setS || cmdSetS)) samples = 5; }     // (as --af3-defaults does a cold fold)
@@ -4466,7 +4618,12 @@ int main(int argc, char** argv) {
       for (int i = 1; i < argc; ++i)
         if (!strcmp(argv[i], "--embeddings-only") || !strncmp(argv[i], "--serve", 7) ||
             !strncmp(argv[i], "--save-", 7) || !strncmp(argv[i], "--load-", 7) ||
-            !strncmp(argv[i], "--frames", 8) || !strncmp(argv[i], "--recycle-tolerance", 19)) {
+            !strncmp(argv[i], "--frames", 8) || !strncmp(argv[i], "--recycle-tolerance", 19)
+#if LF_ALGO_RECYCLE_TOL_V2
+            || !strncmp(argv[i], "--recycle-tol-v2", 16) || !strncmp(argv[i], "--recycle-iface-tol", 19)
+            || !strncmp(argv[i], "--recycle-min-pass", 18) || !strncmp(argv[i], "--recycle-polish", 16)
+#endif
+            ) {
           fprintf(stderr, "several GPUs fold one job at a time: no %s\n", argv[i]); return 1;
         }
     mg::launch(world);
