@@ -68,7 +68,7 @@ struct ZeroYP {
   unsigned* pvDiag;      // (#1109 v3: fl90::diffHacc8OvfPtr() dedicated per-path mask)
   unsigned forceInf;     // (#1109 v3: AF3_DIFF_HACC8_FORCE_OVF path bitmask)
   uint8_t* vt;           // (VT8: optional e4m3 V^T output buffer written by V-column CTAs in 4x192 QK8)
-  int ntok;              // (VT8: tokens per sample, n % 16 == 0)
+  int ntok;              // (VT8: tokens per sample, even n)
 };
 
 inline bool zyCl12On() {
@@ -6078,18 +6078,42 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
         const int ntok = p.ntok;
         const int warpId = (wg << 2) | wiw;
         const int rowBase = m0 + warpId * 16;
-        if (rowBase < p.M && vtPtr != nullptr && ntok > 0) {
+        const int mLim = (p.liveM > 0 && p.liveM < p.M) ? p.liveM : p.M;
+        if (rowBase < mLim && vtPtr != nullptr && ntok > 0) {
           const int hBase = (n0 - 2 * p.blkN) / 48;
-          const int sG = rowBase / ntok, tg = rowBase - sG * ntok;
+          const int nHeads = p.blkN / 48;
           const int nT64 = (ntok + 63) >> 6;
-          const int t64 = tg >> 6, g16 = (tg >> 4) & 3;
-          const size_t hStride = (size_t)nT64 * 3072u;
-          const size_t tileBase = ((size_t)sG * (size_t)(p.blkN / 48) + (size_t)hBase) * hStride
-                                + (size_t)t64 * 3072u + (size_t)g16 * 128u;
+          const uint32_t hStride = (uint32_t)nT64 * 3072u;
+          const bool aligned16 = ((ntok & 15) == 0);
           const float al = p.alphaBlk[2];
           const int hiD = g & 1, k = g >> 1;
           const int dOut = lane >> 2, hiDr = dOut >> 2, jr = dOut & 3, kr = lane & 3;
-          const bool zeroTail = (tg + 16 >= ntok) && ((tg & 16) == 0);
+          // Alias aligned16 tileBase + lane*4 into off0Base to save 1 GPR across the unrolled gg loop.
+          uint32_t off0Base = 0u, off1Base = 0u;
+          bool zeroTail = false;
+          const int r0Vt = rowBase + 2 * kr, r1Vt = r0Vt + 8;
+          const bool ok0Vt = (r0Vt < mLim), ok1Vt = (r1Vt < mLim);
+          if (aligned16) {
+            const int sG = rowBase / ntok, tg = rowBase - sG * ntok;
+            const int t64 = tg >> 6, g16 = (tg >> 4) & 3;
+            off0Base = (uint32_t)(sG * nHeads + hBase) * hStride
+                     + (uint32_t)t64 * 3072u + (uint32_t)g16 * 128u + (uint32_t)lane * 4u;
+            zeroTail = (tg + 16 >= ntok) && ((tg & 16) == 0);
+          } else {
+            // Misaligned even N (e.g., 386..398): independent (s, t) per halfword handles cross-sample warps.
+            if (ok0Vt) {
+              const int s0 = r0Vt / ntok, t0 = r0Vt - s0 * ntok;
+              off0Base = (uint32_t)(s0 * nHeads + hBase) * hStride + (uint32_t)(t0 >> 6) * 3072u
+                       + (uint32_t)(dOut << 4) + (uint32_t)((t0 >> 4) & 3) * 128u
+                       + (uint32_t)((t0 & 6) << 1) + (uint32_t)((t0 & 8) >> 2);
+            }
+            if (ok1Vt) {
+              const int s1 = r1Vt / ntok, t1 = r1Vt - s1 * ntok;
+              off1Base = (uint32_t)(s1 * nHeads + hBase) * hStride + (uint32_t)(t1 >> 6) * 3072u
+                       + (uint32_t)(dOut << 4) + (uint32_t)((t1 >> 4) & 3) * 128u
+                       + (uint32_t)((t1 & 6) << 1) + (uint32_t)((t1 & 8) >> 2);
+            }
+          }
           uint32_t* sVt = reinterpret_cast<uint32_t*>(sm) + warpId * 128;
           auto q2 = [&](float x, float y) __attribute__((always_inline)) -> uint32_t {
             const __nv_fp8x2_e4m3 e(make_float2(x * al, y * al));
@@ -6123,9 +6147,15 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
             for (int ts = 0; ts < 4; ++ts) {
               const uint32_t outW = sVt[(ts << 5) | (hiDr << 4) | ((jr ^ ts) << 2) | (kr ^ ts)];
               const int q8 = gg * 4 + ts, headOff = q8 / 6, d8 = q8 % 6;
-              uint8_t* dst = vtPtr + tileBase + (size_t)headOff * hStride + (size_t)d8 * 512u + (size_t)lane * 4u;
-              *reinterpret_cast<uint32_t*>(dst) = outW;
-              if (zeroTail) *reinterpret_cast<uint32_t*>(dst + 128) = 0u;
+              const uint32_t hdOff = (uint32_t)headOff * hStride + (uint32_t)d8 * 512u;
+              if (aligned16) {
+                uint8_t* dst = vtPtr + off0Base + hdOff;
+                *reinterpret_cast<uint32_t*>(dst) = outW;
+                if (zeroTail) *reinterpret_cast<uint32_t*>(dst + 128) = 0u;
+              } else {
+                if (ok0Vt) *reinterpret_cast<uint16_t*>(vtPtr + off0Base + hdOff) = (uint16_t)(outW & 0xffffu);
+                if (ok1Vt) *reinterpret_cast<uint16_t*>(vtPtr + off1Base + hdOff) = (uint16_t)(outW >> 16);
+              }
             }
             if (gg < 5) __syncwarp();
           }
@@ -6347,6 +6377,10 @@ inline void launchFp8ZeroYTileBlkQk8Vt8(const uint8_t* x8, const uint8_t* w8Perm
   static_assert(smem <= 232448, "fp8ZeroYTileK VT8 smem");
   static_assert(ST * (BM + BN) * BK >= 8192, "fp8ZeroYTileK VT8 sVt scratch");
   const int lm = (liveM > 0 && liveM < M) ? liveM : M;
+  if (ntok <= 0 || (ntok & 1) != 0) {
+    fprintf(stderr, "denoisegemm90: launchFp8ZeroYTileBlkQk8Vt8 requires even ntok > 0 (got %d)\n", ntok);
+    lfExit(1);
+  }
   if (tri90::diffHacc8Active(lm)) {
     fprintf(stderr, "denoisegemm90: launchFp8ZeroYTileBlkQk8Vt8 called with HACC8 active (liveM=%d)\n", lm);
     lfExit(1);

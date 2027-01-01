@@ -5547,6 +5547,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               if (was != now) { CK(cudaMemsetAsync(buf, 0, qkBytes, STREAM)); was = now; }
               return buf;
             };
+            auto clearVt8 = [&](uint8_t* buf, size_t bytes) {
+              // Shared across vg8/qk8Vt (mixTile192PersistK) and r400Pv8t so shape/job changes always re-zero [n..415].
+              static LF_TLS std::map<uint8_t*, std::tuple<uint64_t, int, int, int>> vtShape;
+              auto& was = vtShape[buf];
+              const auto now = std::make_tuple(SCRATCH_RELEASES + 1, n, NS, heads);
+              if (was != now) { CK(cudaMemsetAsync(buf, 0, bytes, STREAM)); was = now; }
+            };
             if (vg8 || qk8Vt) {
               uint8_t* qk8 = nullptr;
               uint8_t* g8 = nullptr;
@@ -5584,12 +5591,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 const size_t vtBytes = (size_t)NS * heads * nT64 * 3072 + 4096;
                 const size_t sVtBytes = (size_t)NS * heads * ((sN + 63) / 64) * 3072 + 4096;
                 vt = scratch<uint8_t>("dt.vt8", sVtBytes);
-                {   // (zero whenever scratch generation or shape changes — belt-and-suspenders with mixTile192PersistK's stateless zero-pad)
-                  static LF_TLS std::map<uint8_t*, std::tuple<uint64_t, int, int, int>> vtShape;
-                  auto& was = vtShape[vt];
-                  const auto now = std::make_tuple(SCRATCH_RELEASES + 1, n, NS, heads);
-                  if (was != now) { CK(cudaMemsetAsync(vt, 0, vtBytes, STREAM)); was = now; }     // (first use too: see dt.qk8)
-                }
+                clearVt8(vt, vtBytes);
                 vtAlpha = w8.a[2] * exp2f((float)vtK);
               }
               // (AF3_QKVG8_MIX, default on: all of it in ONE persistent kernel - dgemm90::mixTile192PersistK - the f16 [q | k] tiles
@@ -5709,10 +5711,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               half* o16 = at(qkvg, 4 * Wd);
               static const int qkv8Nw4 = getenv("AF3_QKVG8_NW4") ? atoi(getenv("AF3_QKVG8_NW4")) : 1;
               const int lm400 = (liveRows > 0 && liveRows < (int)grows) ? liveRows : (int)grows;
-              const bool r400Pv8t = !isR4 && qkv8Nw4 && !tri90::diffHacc8Active(lm400)
-                                  && grows == (size_t)NS * (size_t)n && grows > 1920 && grows <= 2048
-                                  && n == 400 && (n % 16) == 0 && heads == 16 && Wd == 768
-                                  && r400E8On && tk90::tokR400Pv8tOn() && tk90::vt8Takes(n, NS, heads) && !shardedQ;
+              const bool r400Pv8t = !isR4 && qkExpandEnv == 0 && qkv8Nw4 && !tri90::diffHacc8Active(lm400)
+                                  && rows == (size_t)NS * (size_t)n && liveRows == (int)rows && !tok && grows > 1920 && grows <= 2048
+                                  && heads == 16 && Wd == 768
+                                  && r400E8On && tk90::r400Pv8tTakes(n, NS, heads) && !shardedQ;
               if (isR4 && q8Tile == 3)
                 dgemm90::launchFp8ZeroYTileBlkQk8<2, 192, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(qBiasKey), QK8_S, 0, liveRows, g8);
               else if (isR4)
@@ -5723,12 +5725,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 const size_t vtBytes = (size_t)NS * heads * nT64 * 3072 + 4096;
                 const size_t sVtBytes = (size_t)NS * heads * ((sN + 63) / 64) * 3072 + 4096;
                 uint8_t* vt = scratch<uint8_t>("dt.vt8", sVtBytes);
-                {
-                  static LF_TLS std::map<uint8_t*, std::tuple<uint64_t, int, int, int>> vtShape400;
-                  auto& was = vtShape400[vt];
-                  const auto now = std::make_tuple(SCRATCH_RELEASES + 1, n, NS, heads);
-                  if (was != now) { CK(cudaMemsetAsync(vt, 0, vtBytes, STREAM)); was = now; }
-                }
+                clearVt8(vt, vtBytes);
                 float alphaBlkVt[4] = { w8.a[0], w8.a[1], w8.a[2] * exp2f((float)vtK400), w8.a[3] };
                 dgemm90::launchFp8ZeroYTileBlkQk8Vt8<4, 192, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, alphaBlkVt, Wd, qk8, W(qBiasKey), QK8_S, vt, n, 0, liveRows, g8);
                 static const int vtExpandEnv400 = getenv("AF3_VT8_EXPAND") ? atoi(getenv("AF3_VT8_EXPAND")) : 0;
