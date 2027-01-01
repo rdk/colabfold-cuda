@@ -57,6 +57,9 @@ struct ParamsGC8 {
   // One bit per 64-key tile for each (four-row group, head). Null means dense.
   const unsigned* orbitLive = nullptr;
   CUtensorMap orbitK, orbitV;   // single-head views of mk8t and mv8t
+  // Non-null when AF3_GIN_DIRECT_QK=1: 8B-aligned direct uint2 Q8/K8 global store bases.
+  uint8_t* qDirect = nullptr;
+  uint8_t* kDirect = nullptr;
 };
 static_assert(sizeof(ParamsGC8) <= 4096, "producer argument size");
 
@@ -768,8 +771,23 @@ struct LayGC8_Opt {
   static_assert((P_O & 1023) == 0 && (V_O & 1023) == 0 && SMEM <= 232448, "LayGC8_Opt SMEM");
 };
 
-template <bool OPT = false, bool LM = false, bool SEL = false>
+__device__ __forceinline__ void stgU2(uint8_t* ptr, uint32_t x, uint32_t y, uint64_t pol, bool useHint) {
+#if RC8_SM90
+  if (useHint) {
+    asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1, %2}, %3;\n"
+                 :: "l"(ptr), "r"(x), "r"(y), "l"(pol) : "memory");
+  } else {
+    *reinterpret_cast<uint2*>(ptr) = make_uint2(x, y);
+  }
+#else
+  (void)pol; (void)useHint;
+  *reinterpret_cast<uint2*>(ptr) = make_uint2(x, y);
+#endif
+}
+
+template <bool OPT = false, bool LM = false, bool SEL = false, bool DIRECT_QK = false>
 __global__ void __launch_bounds__(512, 1) ginColOnly90K8(const __grid_constant__ ParamsGC8 p) {
+  static_assert(!DIRECT_QK || (OPT && !LM), "DIRECT_QK requires OPT && !LM");
 #if RC8_SM90
   if constexpr (OPT) {
     using LY = LayGC8_Opt;
@@ -844,6 +862,10 @@ __global__ void __launch_bounds__(512, 1) ginColOnly90K8(const __grid_constant__
     const uint32_t dhi = (uint32_t)(dwq >> 32);
     const uint32_t wqlo = (uint32_t)dwq;
     const uint32_t rl = (uint32_t)(16 * wiw + g);
+    const bool qUseHint = DIRECT_QK && (p.qkvProp != 0);
+    const uint64_t qkvPol = qUseHint ? l2Pol(p.qkvProp) : 0ull;
+    const uint64_t n64 = (uint64_t)p.n;
+    const uint64_t RT = (uint64_t)((p.n + 3) >> 2) * (uint64_t)p.T;
 
 
     for (int k = 0; k < nIter; ++k) {
@@ -863,6 +885,10 @@ __global__ void __launch_bounds__(512, 1) ginColOnly90K8(const __grid_constant__
       {
         uint32_t p0[16], p1[16];
         ldTile128(p0, p1, sPu, wiw, lane);
+        if constexpr (DIRECT_QK) {
+          // Direct Q/K bypasses the Q/K warpgroup barriers, so drain prev V TMA store before barSync.
+          if (issuer && k > 0) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+        }
         barSync(1 + wg);
 
         uint32_t mnA = p0[0], mxA_b = p0[0], mnB = p1[0], mxB_b = p1[0];
@@ -927,12 +953,53 @@ __global__ void __launch_bounds__(512, 1) ginColOnly90K8(const __grid_constant__
       chainS8_128(acc, ax8, wqlo, dhi);
       wgCommit();
       if (issuer) {
-        if (k > 0) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+        if constexpr (!DIRECT_QK) {
+          if (k > 0) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+        }
         if (k + 1 < nIter) { const int tn = t + stride, bn = tn / p.n; issueP_rc(tn - bn * p.n, bn * 64, st ^ 1); }
       }
       wgWait0();
       fenceS64(acc);
-      {
+      if constexpr (DIRECT_QK) {
+        const uint32_t qMask = sMask[0];
+        const int s0 = b0 + (int)rl, s1 = s0 + 8;
+        const bool live0 = (s0 < p.n), live1 = (s1 < p.n);
+        if (live0 || live1) {
+          auto emitQ = [&](auto pkTag) __attribute__((always_inline)) {
+            constexpr bool PK = decltype(pkTag)::value;
+            const uint64_t rowStride = PK ? 32ull : 128ull;
+            const uint64_t headStride = PK ? (32ull * n64 * n64) : 32ull;
+            const uint64_t baseA = PK ? (32ull * (uint64_t)ar * n64) : (128ull * (uint64_t)ar * n64);
+            uint8_t* dst0Base = p.qDirect + baseA + (uint64_t)s0 * rowStride + (uint64_t)(8u * q);
+            uint8_t* dst1Base = dst0Base + 8ull * rowStride;
+  #pragma unroll
+            for (int grp = 0; grp < 4; ++grp) {
+              const float sA = invA * sSc[grp], sB = invB * sSc[grp];
+              uint16_t e0[4], e1[4];
+  #pragma unroll
+              for (int jj = 0; jj < 4; ++jj) {
+                const int nb = 4 * grp + jj;
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e0[jj]) : "f"((float)acc[4 * nb] * sA),     "f"((float)acc[4 * nb + 1] * sA));
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e1[jj]) : "f"((float)acc[4 * nb + 2] * sB), "f"((float)acc[4 * nb + 3] * sB));
+              }
+              uint8_t* qPtr0 = dst0Base + (uint64_t)grp * headStride;
+              uint8_t* qPtr1 = dst1Base + (uint64_t)grp * headStride;
+              if (live0) {
+                const uint32_t x0 = ((uint32_t)e0[0] | ((uint32_t)e0[1] << 16)) & qMask;
+                const uint32_t y0 = ((uint32_t)e0[2] | ((uint32_t)e0[3] << 16)) & qMask;
+                stgU2(qPtr0, x0, y0, qkvPol, qUseHint);
+              }
+              if (live1) {
+                const uint32_t x1 = ((uint32_t)e1[0] | ((uint32_t)e1[1] << 16)) & qMask;
+                const uint32_t y1 = ((uint32_t)e1[2] | ((uint32_t)e1[3] << 16)) & qMask;
+                stgU2(qPtr1, x1, y1, qkvPol, qUseHint);
+              }
+            }
+          };
+          if (p.qPk) emitQ(std::true_type{});
+          else       emitQ(std::false_type{});
+        }
+      } else {
         const uint16_t krMaskQ = (uint16_t)sMask[0];
         auto storeQ = [&](auto pkTag) __attribute__((always_inline)) {
           constexpr bool PK = decltype(pkTag)::value;
@@ -969,13 +1036,36 @@ __global__ void __launch_bounds__(512, 1) ginColOnly90K8(const __grid_constant__
         }
       }
 
-      // 2) K IGMMA -> sP + 8192
+      // 2) K IGMMA -> sP + 8192 (or direct uint2 global stores with SWIZZLE_NONE XOR)
       wgFence();
       chainS8_128(acc, ax8, wqlo + (16384u >> 4), dhi);
       wgCommit();
       wgWait0();
       fenceS64(acc);
-      {
+      if constexpr (DIRECT_QK) {
+        const uint32_t kMask = sMask[1];
+        const uint32_t kCol = (8u * q) ^ (((rl >> 2) & 1u) << 4);
+        const uint64_t z = (uint64_t)(ar >> 2) * (uint64_t)p.T + (uint64_t)bT;
+        const uint64_t kRowOff = 2048ull * (uint64_t)(ar & 3) + (uint64_t)(32u * rl + kCol);
+  #pragma unroll
+        for (int grp = 0; grp < 4; ++grp) if (!SEL || (orbitHd & (1u << grp))) {
+          const float sA = invA * sSc[4 + grp], sB = invB * sSc[4 + grp];
+          uint16_t e0[4], e1[4];
+  #pragma unroll
+          for (int jj = 0; jj < 4; ++jj) {
+            const int nb = 4 * grp + jj;
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e0[jj]) : "f"((float)acc[4 * nb] * sA),     "f"((float)acc[4 * nb + 1] * sA));
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e1[jj]) : "f"((float)acc[4 * nb + 2] * sB), "f"((float)acc[4 * nb + 3] * sB));
+          }
+          uint8_t* kPtr0 = p.kDirect + 16384ull * ((uint64_t)grp * RT + z) + kRowOff;
+          const uint32_t x0 = ((uint32_t)e0[0] | ((uint32_t)e0[1] << 16)) & kMask;
+          const uint32_t y0 = ((uint32_t)e0[2] | ((uint32_t)e0[3] << 16)) & kMask;
+          const uint32_t x1 = ((uint32_t)e1[0] | ((uint32_t)e1[1] << 16)) & kMask;
+          const uint32_t y1 = ((uint32_t)e1[2] | ((uint32_t)e1[3] << 16)) & kMask;
+          *reinterpret_cast<uint2*>(kPtr0)        = make_uint2(x0, y0);
+          *reinterpret_cast<uint2*>(kPtr0 + 256u) = make_uint2(x1, y1);
+        }
+      } else {
         uint8_t* sK = sP + 8192u;
         const uint16_t krMaskK = (uint16_t)sMask[1];
         const uint32_t swK = ((rl >> 2) & 1u) << 4;
@@ -4617,22 +4707,31 @@ inline void launchPdl(F fn, unsigned grid, unsigned block, size_t smemBytes, con
 RC8_LINK void launch_ginColOnly90K8(const ParamsGC8& p, bool useLm, int sms, cudaStream_t stream, bool pdl) {
   static const bool gcOpt = !(getenv("AF3_RC8_GC_OPT") && atoi(getenv("AF3_RC8_GC_OPT")) == 0);
   (void)useLm;
-  auto go = [&](auto optTag, auto lmTag, auto selTag) {
-    constexpr bool O = decltype(optTag)::value, L = decltype(lmTag)::value, S = decltype(selTag)::value;
+  auto go = [&](auto optTag, auto lmTag, auto selTag, auto dqkTag) {
+    constexpr bool O = decltype(optTag)::value, L = decltype(lmTag)::value, S = decltype(selTag)::value, D = decltype(dqkTag)::value;
     constexpr int RW = O ? detail::LayGC8_Opt::RW : detail::LayGC8::RW;
     constexpr size_t SM = (size_t)(O ? detail::LayGC8_Opt::SMEM : detail::LayGC8::SMEM);
     const int need = (p.tiles + RW - 1) / RW;
     const unsigned grid = (unsigned)(need < sms ? need : sms);
     static LF_TLS uint64_t attrMask = 0;
-    detail::ensureSmemAttr(attrMask, detail::ginColOnly90K8<O, L, S>, SM);
-    detail::launchPdl(detail::ginColOnly90K8<O, L, S>, grid, 512u, SM, p, stream, pdl);
+    detail::ensureSmemAttr(attrMask, detail::ginColOnly90K8<O, L, S, D>, SM);
+    detail::launchPdl(detail::ginColOnly90K8<O, L, S, D>, grid, 512u, SM, p, stream, pdl);
   };
   if (gcOpt) {
-    if (p.lmKvDst != nullptr)        go(std::true_type{}, std::true_type{}, std::false_type{});
-    else if (p.orbitLive != nullptr) go(std::true_type{}, std::false_type{}, std::true_type{});
-    else                             go(std::true_type{}, std::false_type{}, std::false_type{});
+    if (p.lmKvDst != nullptr) {
+      go(std::true_type{}, std::true_type{}, std::false_type{}, std::false_type{});
+    } else {
+      const bool dqk = (p.qDirect != nullptr && p.kDirect != nullptr);
+      if (p.orbitLive != nullptr) {
+        if (dqk) go(std::true_type{}, std::false_type{}, std::true_type{}, std::true_type{});
+        else     go(std::true_type{}, std::false_type{}, std::true_type{}, std::false_type{});
+      } else {
+        if (dqk) go(std::true_type{}, std::false_type{}, std::false_type{}, std::true_type{});
+        else     go(std::true_type{}, std::false_type{}, std::false_type{}, std::false_type{});
+      }
+    }
   } else {
-    go(std::false_type{}, std::false_type{}, std::false_type{});
+    go(std::false_type{}, std::false_type{}, std::false_type{}, std::false_type{});
   }
 }
 

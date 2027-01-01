@@ -128,8 +128,8 @@ inline int ggCf(const ParamsGG& p) {
   if (!p.tt && !p.tto && !p.v8t && !p.v8only && !p.kv8p && !p.k8tOn && !p.blk32kOn && !p.blk32kOnly) return 1;
   return 0;
 }
-inline GgQkvS8W ggQkvS8Pack(const half* dQkv, const half* dB) {
-  static LF_TLS std::map<std::pair<const half*, const half*>, GgQkvS8W> made;
+inline GgQkvS8W ggQkvS8Pack(const half* dQkv, const half* dB, bool permQk = false) {
+  static LF_TLS std::map<std::pair<std::pair<const half*, const half*>, bool>, GgQkvS8W> made;
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
@@ -138,7 +138,7 @@ inline GgQkvS8W ggQkvS8Pack(const half* dQkv, const half* dB) {
     });
     hooked = true;
   }
-  const std::pair<const half*, const half*> key{ dQkv, dB };
+  const std::pair<std::pair<const half*, const half*>, bool> key{ { dQkv, dB }, permQk };
   auto it = made.find(key);
   if (it != made.end()) return it->second;
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
@@ -207,9 +207,23 @@ inline GgQkvS8W ggQkvS8Pack(const half* dQkv, const half* dB) {
     }
     const double st = (gmx > 0.0) ? (gmx / 127.0) : 1.0;
     pSc[grp] = (gmx > 0.0) ? (float)st : 0.f;
-    for (int r = 0; r < 32; ++r) {
-      const int n = grp * 32 + r;
-      if (gmx > 0.0) quantRowComp(hQkv.data() + (size_t)n * 128, st, pQkv + (size_t)n * 128);
+    if (permQk && grp < 8) {
+      // Permute Q/K output rows within each 32-row head group: phys(8*j + 2*q + b) <- log(8*q + 2*j + b)
+      // so each lane owns 8 contiguous FP8 bytes for direct uint2 global stores.
+      for (int j = 0; j < 4; ++j) {
+        for (int q = 0; q < 4; ++q) {
+          for (int b = 0; b < 2; ++b) {
+            const int phys = grp * 32 + 8 * j + 2 * q + b;
+            const int log  = grp * 32 + 8 * q + 2 * j + b;
+            if (gmx > 0.0) quantRowComp(hQkv.data() + (size_t)log * 128, st, pQkv + (size_t)phys * 128);
+          }
+        }
+      }
+    } else {
+      for (int r = 0; r < 32; ++r) {
+        const int n = grp * 32 + r;
+        if (gmx > 0.0) quantRowComp(hQkv.data() + (size_t)n * 128, st, pQkv + (size_t)n * 128);
+      }
     }
   }
   for (int r = 0; r < 4; ++r) {
@@ -230,7 +244,8 @@ inline GgQkvS8W ggQkvS8Pack(const half* dQkv, const half* dB) {
   CK(cudaStreamSynchronize(strm));
   GgQkvS8W out{ reinterpret_cast<const int8_t*>(dev),
                 reinterpret_cast<const int8_t*>(dev + 384 * 128),
-                reinterpret_cast<const float*>(dev + 384 * 128 + 4 * 128) };
+                reinterpret_cast<const float*>(dev + 384 * 128 + 4 * 128),
+                permQk };
   return made[key] = out;
 }
 
@@ -254,8 +269,6 @@ inline bool runGinColOnly8(const float* pair, const float* gmQ, const float* btQ
   const float vShiftC = qkvVShift(vs, n, true);
   const half* wqF = foldZeroSumRows(WqCol, gin90::NQ, 0, 384, gmQ, btQ, qkvKShift(n, vs != 1.f), vShiftC * (1.f / 32.f));
   const half* wbF = foldZeroSumRows(WbCol, 16, 0, 4, gmQ, btQ);
-  const GgQkvS8W qs8 = ggQkvS8Pack(wqF, wbF);
-  if (!qs8.wQkv || !qs8.wB || !qs8.dSc) return false;
   const int T = (n + 63) / 64;
   const int n4 = fl90::kv8pRows(n);
   const uint64_t RT = (uint64_t)(n4 >> 2) * (uint64_t)T;
@@ -263,6 +276,14 @@ inline bool runGinColOnly8(const float* pair, const float* gmQ, const float* btQ
   uint8_t* buf = (fl90::compactQEnv() >= 2) ? reinterpret_cast<uint8_t*>(out) + (size_t)128 * n * n
                : fl90::v8tScratch(0, (size_t)2 * n4 * T * 8192u);
   if (!buf) return false;
+  // AF3_GIN_DIRECT_QK=0 (default): exact C404 SMEM+TMA rollback; =1: permuted INT8 weights + direct uint2 Q/K stores (no LM).
+  static const bool directQkEnv = getenv("AF3_GIN_DIRECT_QK") && atoi(getenv("AF3_GIN_DIRECT_QK")) != 0;
+  static const bool gcOptEnv = !(getenv("AF3_RC8_GC_OPT") && atoi(getenv("AF3_RC8_GC_OPT")) == 0);
+  const bool willLm = fl90::SPARSE_PASS && !fl90::TRI_KEY_PASS && fl90::spLm64Env() > 0 && fl90::spLm64FuseEnv() > 0 &&
+      (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 9) && n >= fl90::spMinNEnv() && T >= 4 && T <= 32;
+  const bool useDirectQk = directQkEnv && gcOptEnv && !willLm && ((((uintptr_t)out | (uintptr_t)buf) & 7u) == 0u);
+  const GgQkvS8W qs8 = ggQkvS8Pack(wqF, wbF, useDirectQk);
+  if (!qs8.wQkv || !qs8.wB || !qs8.dSc || qs8.permQk != useDirectQk) return false;
   fl90::kv8pPadFill(buf, n, T);
   rowcol8_90::ParamsGC8 p{};
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair,
@@ -297,6 +318,10 @@ inline bool runGinColOnly8(const float* pair, const float* gmQ, const float* btQ
   p.kvrnd8 = kvRnd8Mode(n);
   if (p.kvrnd8) p.pvOvf = fl90::pvOvfPtr();
   p.qkvProp = goutL2Prop((goutL2Mask() & 8) ? 2 : 0);
+  if (useDirectQk) {
+    p.qDirect = reinterpret_cast<uint8_t*>(out);
+    p.kDirect = buf;
+  }
   const bool biasT = fl90::biasTEnv() && !swapBias &&
       ((n >= 769 && (T == 13 || (n >= 961 && (T % 4) != 1))) ||
        fl90::s8New4(n) || fl90::s8Q4(n) || fl90::flS8_400(n) ||

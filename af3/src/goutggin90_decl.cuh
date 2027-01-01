@@ -109,4 +109,4 @@ template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD =
 __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_constant__ PT p);
 __global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
  const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst, float kshift, float vshift, int rnd = 0);
-struct GgQkvS8W { const int8_t* wQkv = nullptr; const int8_t* wB = nullptr; const float* dSc = nullptr; };
+struct GgQkvS8W { const int8_t* wQkv = nullptr; const int8_t* wB = nullptr; const float* dSc = nullptr; bool permQk = false; };
