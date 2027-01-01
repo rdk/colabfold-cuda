@@ -1412,6 +1412,26 @@ struct LayGT3HalfW2 {
   static constexpr int SMEM    = BAR_O   + NBARS * 8 + 16;
   static_assert(SMEM <= 232448, "LayGT3HalfW2 SMEM");
 };
+// UnifiedPass-HalfW2 (AF3_RC8_GT_UNIFIED=1): single shared nPass=1 transition weight group across cw=0,1,2 (arrCnt=12).
+// Barriers: 12 activation/pair (0..11) + 6 weight (12..17) + 2 resident-weight (18..19) = 20 barriers (160 B).
+struct LayGT3HalfW2Unified {
+  static constexpr int NCWG = 3, NTHR = 512, HTILE = 16384;
+  static constexpr int P_O     = 0;                       // 32,768 (2 P slots)
+  static constexpr int XY_O    = P_O     + 2 * HTILE;     // 49,152 (3 XY slots)
+  static constexpr int WOUT_O  = XY_O    + NCWG * HTILE;  // 16,384 (sWout col)
+  static constexpr int WG_O    = WOUT_O  + 16384;         // 16,384 (sWg col)
+  static constexpr int WOUTR_O = WG_O    + 16384;         // 16,384 (sWoutRow)
+  static constexpr int WGR_O   = WOUTR_O + 16384;         // 16,384 (sWgRow)
+  static constexpr int WR_O    = WGR_O   + 16384;         // 32,768 (2 W1 ring)
+  static constexpr int W2_O    = WR_O    + 32768;         // 49,152 (W2_dyn + W2[1] res + W2[3] res)
+  static constexpr int F_O     = W2_O    + 49152;         //  2,048 (sGmT, sBtT)
+  static constexpr int BAR_O   = F_O     + 4 * C * 4;     // 231,424
+  static constexpr int NBARS   = 20;                      // 12 act/pair + 6 weight + 2 resident-weight = 160 B
+  static constexpr int SMEM    = BAR_O   + NBARS * 8 + 16;
+  static_assert(BAR_O == 231424, "LayGT3HalfW2Unified BAR_O");
+  static_assert(NBARS == 20, "LayGT3HalfW2Unified NBARS");
+  static_assert(SMEM == 231600 && SMEM <= 232448, "LayGT3HalfW2Unified SMEM");
+};
 
 #if RC8_SM90
 // The fast dimension contains four consecutive 32-byte positions of one head.
@@ -1422,10 +1442,10 @@ __device__ __forceinline__ void orbitLoad128(uint32_t dst, const CUtensorMap* m,
 }
 #endif
 
-template <bool EDGE, bool GENIE, int PK = 0>
+template <bool EDGE, bool GENIE, int PK = 0, bool UNIFIED = false>
 __global__ void __launch_bounds__(512, 1) goutTrans3K8HalfW2(const __grid_constant__ ParamsGT3B8 p) {
 #if RC8_SM90
-  using L = LayGT3HalfW2;
+  using L = typename std::conditional<UNIFIED, LayGT3HalfW2Unified, LayGT3HalfW2>::type;
   constexpr int NHW = 4;
   extern __shared__ __align__(1024) uint8_t smem[];
   auto sWoutFn    = [&]() __attribute__((always_inline)) { return smem + L::WOUT_O; };
@@ -1439,12 +1459,12 @@ __global__ void __launch_bounds__(512, 1) goutTrans3K8HalfW2(const __grid_consta
   auto m2FullFn   = [&](int c) __attribute__((always_inline)) { return barsFn() + 3 + c; };
   auto pFullFn    = [&](int c) __attribute__((always_inline)) { return barsFn() + 6 + c; };
   auto pEmptyFn   = [&](int c) __attribute__((always_inline)) { return barsFn() + 9 + c; };
-  auto w1FullFn   = [&](int g, int s) __attribute__((always_inline)) { return barsFn() + 12 + g * 2 + s; };
-  auto w1EmptyFn  = [&](int g, int s) __attribute__((always_inline)) { return barsFn() + 16 + g * 2 + s; };
-  auto w2FullFn   = [&](int g) __attribute__((always_inline)) { return barsFn() + 20 + g; };
-  auto w2EmptyFn  = [&](int g) __attribute__((always_inline)) { return barsFn() + 22 + g; };
-  auto wResFn     = [&]() __attribute__((always_inline)) { return barsFn() + 24; };
-  auto rdyW2Fn    = [&]() __attribute__((always_inline)) { return barsFn() + 25; };
+  auto w1FullFn   = [&](int g, int s) __attribute__((always_inline)) { return UNIFIED ? (barsFn() + 12 + s) : (barsFn() + 12 + g * 2 + s); };
+  auto w1EmptyFn  = [&](int g, int s) __attribute__((always_inline)) { return UNIFIED ? (barsFn() + 14 + s) : (barsFn() + 16 + g * 2 + s); };
+  auto w2FullFn   = [&](int g) __attribute__((always_inline)) { return UNIFIED ? (barsFn() + 16) : (barsFn() + 20 + g); };
+  auto w2EmptyFn  = [&](int g) __attribute__((always_inline)) { return UNIFIED ? (barsFn() + 17) : (barsFn() + 22 + g); };
+  auto wResFn     = [&]() __attribute__((always_inline)) { return barsFn() + (UNIFIED ? 18 : 24); };
+  auto rdyW2Fn    = [&]() __attribute__((always_inline)) { return barsFn() + (UNIFIED ? 19 : 25); };
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(~0u, tid >> 7, 0);
@@ -1478,8 +1498,9 @@ __global__ void __launch_bounds__(512, 1) goutTrans3K8HalfW2(const __grid_consta
   }
   if (tid == 0) {
     for (int c = 0; c < 3; ++c) { barInit(xFullFn(c), 1); barInit(m2FullFn(c), 1); barInit(pFullFn(c), 1); barInit(pEmptyFn(c), 4); }
-    for (int g = 0; g < 2; ++g) {
-      const int arrCnt = (g == 0) ? 8 : 4;
+    constexpr int NG = UNIFIED ? 1 : 2;
+    for (int g = 0; g < NG; ++g) {
+      const int arrCnt = UNIFIED ? 12 : ((g == 0) ? 8 : 4);
       barInit(w2FullFn(g), 1); barInit(w2EmptyFn(g), arrCnt);
       for (int s = 0; s < 2; ++s) { barInit(w1FullFn(g, s), 1); barInit(w1EmptyFn(g, s), arrCnt); }
     }
@@ -1538,7 +1559,7 @@ __global__ void __launch_bounds__(512, 1) goutTrans3K8HalfW2(const __grid_consta
       const uint32_t wr0 = su(smem + L::WR_O);
       int prevG0 = -1, prevG1 = -1; uint32_t prevPh0 = 0u, prevPh1 = 0u;
       for (int it = 0; it < nIter; ++it) {
-        const int nPass = (iterLive(it) >= 3) ? 2 : 1;
+        const int nPass = UNIFIED ? 1 : ((iterLive(it) >= 3) ? 2 : 1);
         for (int g = 0; g < nPass; ++g) {
           for (int j = 0; j < NHW; ++j) {
             const uint32_t ph = (uint32_t)(j & 1);
@@ -1558,7 +1579,7 @@ __global__ void __launch_bounds__(512, 1) goutTrans3K8HalfW2(const __grid_consta
       tma3(dstW2 + 32768u, &p.m2e, rdyW2Fn(), 0, 384);
       int prevG = -1; uint32_t prevPh = 0u;
       for (int it = 0; it < nIter; ++it) {
-        const int nPass = (iterLive(it) >= 3) ? 2 : 1;
+        const int nPass = UNIFIED ? 1 : ((iterLive(it) >= 3) ? 2 : 1);
         for (int g = 0; g < nPass; ++g) {
           if (prevG >= 0) barWait(w2EmptyFn(prevG), prevPh);
           barExpect(w2FullFn(g), 16384); tma3(dstW2, &p.m2e, w2FullFn(g), 0, 0);
@@ -1582,7 +1603,7 @@ __global__ void __launch_bounds__(512, 1) goutTrans3K8HalfW2(const __grid_consta
   for (int it = 0; it < nIter; ++it) {
     bool valid; const int tIdx = tileAt(it, cw, valid);
     if (!valid) {
-      if (cw == 1) {
+      if (UNIFIED || cw == 1) {
         for (int j = 0; j < NHW; ++j) {
           const uint32_t p1 = (uint32_t)(j & 1);
           barWait(w1FullFn(0, 0), p1); __syncwarp(); if (lane == 0) barArrive(w1EmptyFn(0, 0));
@@ -1753,7 +1774,7 @@ __global__ void __launch_bounds__(512, 1) goutTrans3K8HalfW2(const __grid_consta
 #pragma unroll
     for (int e = 0; e < 4; ++e) fenceR4(af8[e]);
     {
-      const int myG = (cw < 2) ? 0 : 1;
+      const int myG = UNIFIED ? 0 : ((cw < 2) ? 0 : 1);
       const float inv1Eff = (16.f / AF3_GT3_TSC) * p.inv1;
       const float w2Sc = fminf(0.125f, 8.f * p.inv2);
       const __half2 hinv1H2 = __float2half2_rn(0.5f * inv1Eff);
@@ -4639,37 +4660,48 @@ RC8_LINK void launch_ginColOnly90K8(const ParamsGC8& p, bool useLm, int sms, cud
 RC8_LINK void launch_goutTrans3K8Both(const ParamsGT3B8& p, bool edge, int sms, cudaStream_t stream, bool pdl, int layout = 0) {
   static const bool gtOpt = !(getenv("AF3_RC8_GT_OPT") && atoi(getenv("AF3_RC8_GT_OPT")) == 0);
   static const bool gtPriv = !(getenv("AF3_RC8_GT_PRIV") && atoi(getenv("AF3_RC8_GT_PRIV")) == 0);
+  static const bool gtUnified = getenv("AF3_RC8_GT_UNIFIED") && atoi(getenv("AF3_RC8_GT_UNIFIED")) != 0;
   const unsigned grid = (unsigned)(p.pairs < sms ? p.pairs : sms);
   if (grid == 0) return;
   if (layout) {
     if (!gtOpt || !gtPriv || !p.nat || (layout != 1 && layout != 11)) std::abort();
-    constexpr size_t SM = (size_t)detail::LayGT3HalfW2::SMEM;
-    auto goPacked = [&](auto eTag, auto kTag) {
+    auto goPacked = [&](auto eTag, auto kTag, auto uTag) {
       constexpr bool E = decltype(eTag)::value;
       constexpr int K = decltype(kTag)::value;
+      constexpr bool U = decltype(uTag)::value;
+      constexpr size_t SM = U ? (size_t)detail::LayGT3HalfW2Unified::SMEM : (size_t)detail::LayGT3HalfW2::SMEM;
       static LF_TLS uint64_t attrMask = 0;
-      detail::ensureSmemAttr(attrMask, detail::goutTrans3K8HalfW2<E, false, K>, SM);
-      detail::launchPdl(detail::goutTrans3K8HalfW2<E, false, K>, grid, 512u, SM, p, stream, pdl);
+      detail::ensureSmemAttr(attrMask, detail::goutTrans3K8HalfW2<E, false, K, U>, SM);
+      detail::launchPdl(detail::goutTrans3K8HalfW2<E, false, K, U>, grid, 512u, SM, p, stream, pdl);
+    };
+    auto pickU = [&](auto eTag, auto kTag) {
+      if (gtUnified) goPacked(eTag, kTag, std::true_type{});
+      else           goPacked(eTag, kTag, std::false_type{});
     };
     if (edge) {
-      if (layout == 11) goPacked(std::true_type{}, std::integral_constant<int, 11>{});
-      else              goPacked(std::true_type{}, std::integral_constant<int, 1>{});
+      if (layout == 11) pickU(std::true_type{}, std::integral_constant<int, 11>{});
+      else              pickU(std::true_type{}, std::integral_constant<int, 1>{});
     } else {
-      if (layout == 11) goPacked(std::false_type{}, std::integral_constant<int, 11>{});
-      else              goPacked(std::false_type{}, std::integral_constant<int, 1>{});
+      if (layout == 11) pickU(std::false_type{}, std::integral_constant<int, 11>{});
+      else              pickU(std::false_type{}, std::integral_constant<int, 1>{});
     }
     return;
   }
   if (gtOpt && gtPriv) {
-    constexpr size_t SM = (size_t)detail::LayGT3HalfW2::SMEM;
-    auto goPriv = [&](auto eTag) {
+    auto goPriv = [&](auto eTag, auto uTag) {
       constexpr bool E = decltype(eTag)::value;
+      constexpr bool U = decltype(uTag)::value;
+      constexpr size_t SM = U ? (size_t)detail::LayGT3HalfW2Unified::SMEM : (size_t)detail::LayGT3HalfW2::SMEM;
       static LF_TLS uint64_t attrMask = 0;
-      detail::ensureSmemAttr(attrMask, detail::goutTrans3K8HalfW2<E, false>, SM);
-      detail::launchPdl(detail::goutTrans3K8HalfW2<E, false>, grid, 512u, SM, p, stream, pdl);
+      detail::ensureSmemAttr(attrMask, detail::goutTrans3K8HalfW2<E, false, 0, U>, SM);
+      detail::launchPdl(detail::goutTrans3K8HalfW2<E, false, 0, U>, grid, 512u, SM, p, stream, pdl);
     };
-    if (edge) goPriv(std::true_type{});
-    else      goPriv(std::false_type{});
+    auto pickU = [&](auto eTag) {
+      if (gtUnified) goPriv(eTag, std::true_type{});
+      else           goPriv(eTag, std::false_type{});
+    };
+    if (edge) pickU(std::true_type{});
+    else      pickU(std::false_type{});
     return;
   }
   constexpr size_t SM = (size_t)detail::LayGT3B8::SMEM;
