@@ -5708,10 +5708,38 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               }
               half* o16 = at(qkvg, 4 * Wd);
               static const int qkv8Nw4 = getenv("AF3_QKVG8_NW4") ? atoi(getenv("AF3_QKVG8_NW4")) : 1;
+              const int lm400 = (liveRows > 0 && liveRows < (int)grows) ? liveRows : (int)grows;
+              const bool r400Pv8t = !isR4 && qkv8Nw4 && !tri90::diffHacc8Active(lm400)
+                                  && grows == (size_t)NS * (size_t)n && grows > 1920 && grows <= 2048
+                                  && n == 400 && (n % 16) == 0 && heads == 16 && Wd == 768
+                                  && r400E8On && tk90::tokR400Pv8tOn() && tk90::vt8Takes(n, NS, heads) && !shardedQ;
               if (isR4 && q8Tile == 3)
                 dgemm90::launchFp8ZeroYTileBlkQk8<2, 192, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(qBiasKey), QK8_S, 0, liveRows, g8);
               else if (isR4)
                 dgemm90::launchFp8ZeroYTileBlkQk8<2, 256, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(qBiasKey), QK8_S, 0, liveRows, g8);
+              else if (r400Pv8t) {
+                static const int vtK400 = getenv("AF3_VT8_K") ? atoi(getenv("AF3_VT8_K")) : 2;
+                const int nT64 = (n + 63) / 64;
+                const size_t vtBytes = (size_t)NS * heads * nT64 * 3072 + 4096;
+                const size_t sVtBytes = (size_t)NS * heads * ((sN + 63) / 64) * 3072 + 4096;
+                uint8_t* vt = scratch<uint8_t>("dt.vt8", sVtBytes);
+                {
+                  static LF_TLS std::map<uint8_t*, std::tuple<uint64_t, int, int, int>> vtShape400;
+                  auto& was = vtShape400[vt];
+                  const auto now = std::make_tuple(SCRATCH_RELEASES + 1, n, NS, heads);
+                  if (was != now) { CK(cudaMemsetAsync(vt, 0, vtBytes, STREAM)); was = now; }
+                }
+                float alphaBlkVt[4] = { w8.a[0], w8.a[1], w8.a[2] * exp2f((float)vtK400), w8.a[3] };
+                dgemm90::launchFp8ZeroYTileBlkQk8Vt8<4, 192, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, alphaBlkVt, Wd, qk8, W(qBiasKey), QK8_S, vt, n, 0, liveRows, g8);
+                static const int vtExpandEnv400 = getenv("AF3_VT8_EXPAND") ? atoi(getenv("AF3_VT8_EXPAND")) : 0;
+                if (vtExpandEnv400 > 0) {
+                  pdlLaunch(vtExpandK, dim3((unsigned)krows), dim3(192), 0, (const uint8_t*)vt, o16 + 2 * Wd, 4 * Wd, n, nT64, heads, exp2f((float)-vtK400));
+                  vtBlk = nullptr; vtBlkScale = 0.f; vtMustRun = false;
+                } else {
+                  vtBlk = vt; vtBlkScale = exp2f((float)-vtK400) * (tokV256 ? 256.f : 1.f);
+                  vtMustRun = true;
+                }
+              }
               else if (qkv8Nw4 && grows > 1920 && grows <= 2048)
                 dgemm90::launchFp8ZeroYTileBlkQk8<4, 192, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(qBiasKey), QK8_S, 0, liveRows, g8);
               else

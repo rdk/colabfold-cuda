@@ -137,6 +137,14 @@ template __global__ void tok90R400_128E8K<false, false>(const __grid_constant__ 
 template __global__ void tok90R400_128E8K<false, true>(const __grid_constant__ R2TailParams p);
 template __global__ void tok90R400_128E8K<true, false>(const __grid_constant__ R2TailParams p);
 template __global__ void tok90R400_128E8K<true, true>(const __grid_constant__ R2TailParams p);
+template __global__ void tok90R400_128E8Pv8tK<false, false, false>(const __grid_constant__ R3VtParams p);
+template __global__ void tok90R400_128E8Pv8tK<false, false, true>(const __grid_constant__ R3VtParams p);
+template __global__ void tok90R400_128E8Pv8tK<false, true, false>(const __grid_constant__ R3VtParams p);
+template __global__ void tok90R400_128E8Pv8tK<false, true, true>(const __grid_constant__ R3VtParams p);
+template __global__ void tok90R400_128E8Pv8tK<true, false, false>(const __grid_constant__ R3VtParams p);
+template __global__ void tok90R400_128E8Pv8tK<true, false, true>(const __grid_constant__ R3VtParams p);
+template __global__ void tok90R400_128E8Pv8tK<true, true, false>(const __grid_constant__ R3VtParams p);
+template __global__ void tok90R400_128E8Pv8tK<true, true, true>(const __grid_constant__ R3VtParams p);
 template __global__ void tok90R3FullK<false, false>(const __grid_constant__ Params p);
 template __global__ void tok90R3FullK<false, true>(const __grid_constant__ Params p);
 template __global__ void tok90R3FullK<true, false>(const __grid_constant__ Params p);

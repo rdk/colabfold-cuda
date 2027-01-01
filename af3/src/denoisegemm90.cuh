@@ -67,6 +67,8 @@ struct ZeroYP {
   unsigned* pvOvf;       // (#1109 v3: fl90::pvOvfPtr() when HACC8=true)
   unsigned* pvDiag;      // (#1109 v3: fl90::diffHacc8OvfPtr() dedicated per-path mask)
   unsigned forceInf;     // (#1109 v3: AF3_DIFF_HACC8_FORCE_OVF path bitmask)
+  uint8_t* vt;           // (VT8: optional e4m3 V^T output buffer written by V-column CTAs in 4x192 QK8)
+  int ntok;              // (VT8: tokens per sample, n % 16 == 0)
 };
 
 inline bool zyCl12On() {
@@ -5509,13 +5511,15 @@ inline void launchF16Tile192(const half* x, const half* wKMajorPerm32, half* out
 //  being the kernel two back, which the one before waited for before letting dependents start. So nothing waits at the start and
 //  this grid's blocks run beside that kernel's on whatever SMs it leaves free; each block waits for it at its END instead, so
 //  that the kernel after this one, which waits for this grid alone, still finds both finished)
-template <int NW, int BN, int ST, int KFIX = 0, bool BLK = false, bool LATE = false, bool QK8 = false, bool FUSE_RES = false, bool HACC8 = false, int Y8_FMT = 0, bool U1536 = false>
+template <int NW, int BN, int ST, int KFIX = 0, bool BLK = false, bool LATE = false, bool QK8 = false, bool FUSE_RES = false, bool HACC8 = false, int Y8_FMT = 0, bool U1536 = false, bool VT8 = false>
 __global__ void __launch_bounds__(128 * NW, 1)
 fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   static_assert(NW == 1 || NW == 2 || NW == 3 || NW == 4, "fp8ZeroYTileK NW");
   static_assert(BN == 96 || BN == 192 || BN == 256, "fp8ZeroYTileK BN");
   constexpr int BM = 64 * NW, BK = 128, AB = BM * BK, BB = BN * BK, SB = AB + BB;
+  static_assert(!VT8 || (NW == 4 && BN == 192 && BLK && QK8 && !LATE && !FUSE_RES && !HACC8 && ST * SB >= 8192),
+                "fp8ZeroYTileK VT8 requires 4x192 BLK QK8 non-LATE non-FUSE_RES non-HACC8 ST*SB>=8192");
   extern __shared__ __align__(1024) uint8_t sm[];
   uint8_t* sA = sm;
   uint8_t* sB = sm + ST * AB;
@@ -6067,6 +6071,68 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
       if constexpr (LATE) { PDL_WAIT(); }
       return;
     }
+    if constexpr (VT8) {
+      if (n0 >= 2 * p.blkN && n0 < 3 * p.blkN) {
+        __syncthreads();
+        uint8_t* const vtPtr = p.vt;
+        const int ntok = p.ntok;
+        const int warpId = (wg << 2) | wiw;
+        const int rowBase = m0 + warpId * 16;
+        if (rowBase < p.M && vtPtr != nullptr && ntok > 0) {
+          const int hBase = (n0 - 2 * p.blkN) / 48;
+          const int sG = rowBase / ntok, tg = rowBase - sG * ntok;
+          const int nT64 = (ntok + 63) >> 6;
+          const int t64 = tg >> 6, g16 = (tg >> 4) & 3;
+          const size_t hStride = (size_t)nT64 * 3072u;
+          const size_t tileBase = ((size_t)sG * (size_t)(p.blkN / 48) + (size_t)hBase) * hStride
+                                + (size_t)t64 * 3072u + (size_t)g16 * 128u;
+          const float al = p.alphaBlk[2];
+          const int hiD = g & 1, k = g >> 1;
+          const int dOut = lane >> 2, hiDr = dOut >> 2, jr = dOut & 3, kr = lane & 3;
+          const bool zeroTail = (tg + 16 >= ntok) && ((tg & 16) == 0);
+          uint32_t* sVt = reinterpret_cast<uint32_t*>(sm) + warpId * 128;
+          auto q2 = [&](float x, float y) __attribute__((always_inline)) -> uint32_t {
+            const __nv_fp8x2_e4m3 e(make_float2(x * al, y * al));
+            return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e));
+          };
+#pragma unroll
+          for (int gg = 0; gg < 6; ++gg) {
+            const int b = gg * 16;
+            const uint32_t r0_03 = q2(acc[b + 0], acc[b + 1]) | (q2(acc[b + 4], acc[b + 5]) << 16);
+            const uint32_t r0_47 = q2(acc[b + 8], acc[b + 9]) | (q2(acc[b + 12], acc[b + 13]) << 16);
+            const uint32_t r1_03 = q2(acc[b + 2], acc[b + 3]) | (q2(acc[b + 6], acc[b + 7]) << 16);
+            const uint32_t r1_47 = q2(acc[b + 10], acc[b + 11]) | (q2(acc[b + 14], acc[b + 15]) << 16);
+            const uint32_t t01 = __byte_perm(r0_03, r1_03, 0x5140u);
+            const uint32_t t23 = __byte_perm(r0_03, r1_03, 0x7362u);
+            const uint32_t t45 = __byte_perm(r0_47, r1_47, 0x5140u);
+            const uint32_t t67 = __byte_perm(r0_47, r1_47, 0x7362u);
+            const uint32_t recv0 = __shfl_xor_sync(~0u, hiD ? t01 : t45, 4);
+            const uint32_t recv1 = __shfl_xor_sync(~0u, hiD ? t23 : t67, 4);
+            const uint32_t p0a = hiD ? recv0 : t01, p0b = hiD ? t45 : recv0;
+            const uint32_t p1a = hiD ? recv1 : t23, p1b = hiD ? t67 : recv1;
+            const uint32_t w0 = __byte_perm(p0a, p0b, 0x5140u);
+            const uint32_t w1 = __byte_perm(p0a, p0b, 0x7362u);
+            const uint32_t w2 = __byte_perm(p1a, p1b, 0x5140u);
+            const uint32_t w3 = __byte_perm(p1a, p1b, 0x7362u);
+            sVt[(tig << 5) | (hiD << 4) | ((0 ^ tig) << 2) | (k ^ tig)] = w0;
+            sVt[(tig << 5) | (hiD << 4) | ((1 ^ tig) << 2) | (k ^ tig)] = w1;
+            sVt[(tig << 5) | (hiD << 4) | ((2 ^ tig) << 2) | (k ^ tig)] = w2;
+            sVt[(tig << 5) | (hiD << 4) | ((3 ^ tig) << 2) | (k ^ tig)] = w3;
+            __syncwarp();
+#pragma unroll
+            for (int ts = 0; ts < 4; ++ts) {
+              const uint32_t outW = sVt[(ts << 5) | (hiDr << 4) | ((jr ^ ts) << 2) | (kr ^ ts)];
+              const int q8 = gg * 4 + ts, headOff = q8 / 6, d8 = q8 % 6;
+              uint8_t* dst = vtPtr + tileBase + (size_t)headOff * hStride + (size_t)d8 * 512u + (size_t)lane * 4u;
+              *reinterpret_cast<uint32_t*>(dst) = outW;
+              if (zeroTail) *reinterpret_cast<uint32_t*>(dst + 128) = 0u;
+            }
+            if (gg < 5) __syncwarp();
+          }
+        }
+        return;
+      }
+    }
   }
   const float alpha = BLK ? p.alphaBlk[n0 / p.blkN] : p.alpha;
 #pragma unroll
@@ -6268,6 +6334,37 @@ inline void launchFp8ZeroYTileBlkQk8(const uint8_t* x8, const uint8_t* w8Perm32,
   static LF_TLS bool attr = false;
   if (!attr) { CK(cudaFuncSetAttribute(fp8ZeroYTileK<NW, BN, ST, KFIX, true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
   pdlLaunch(fp8ZeroYTileK<NW, BN, ST, KFIX, true, false, true>, gr, dim3(128 * NW), smem, p);
+}
+
+// 1-wave 4x192 QK8 + fused in-epilogue e4m3 V^T writer (AF3_TOK_R400_PV8T=1, HACC8=false only).
+template <int NW, int BN, int ST, int KFIX = 0>
+inline void launchFp8ZeroYTileBlkQk8Vt8(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, int N, int K,
+                                        const float* alphaBlk, int blkN, uint8_t* qk8, const float* qBias, float qkS,
+                                        uint8_t* vt, int ntok, int ldOut = 0, int liveM = -1, uint8_t* g8 = nullptr) {
+  static_assert(NW == 4 && BN == 192, "launchFp8ZeroYTileBlkQk8Vt8 requires 4x192");
+  constexpr int BM = 64 * NW, BK = 128;
+  constexpr int smem = ST * (BM + BN) * BK + 128 + BN * 4;
+  static_assert(smem <= 232448, "fp8ZeroYTileK VT8 smem");
+  static_assert(ST * (BM + BN) * BK >= 8192, "fp8ZeroYTileK VT8 sVt scratch");
+  const int lm = (liveM > 0 && liveM < M) ? liveM : M;
+  if (tri90::diffHacc8Active(lm)) {
+    fprintf(stderr, "denoisegemm90: launchFp8ZeroYTileBlkQk8Vt8 called with HACC8 active (liveM=%d)\n", lm);
+    lfExit(1);
+  }
+  ZeroYP p{};
+  p.warm = w8Perm32;
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, 128);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, K, N, (size_t)K, BK, 96);
+  p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = alphaBlk[0]; p.blkN = blkN; p.ldOut = ldOut > 0 ? ldOut : N; p.liveM = lm;
+  p.qk8 = qk8; p.g8 = g8; p.qBias = qBias; p.qkS = qkS;
+  p.vt = vt; p.ntok = ntok;
+  for (int q = 0; q < N / blkN && q < 4; ++q) p.alphaBlk[q] = alphaBlk[q];
+  const dim3 gr((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN));
+  using KFn = decltype(&fp8ZeroYTileK<NW, BN, ST, KFIX, true, false, true, false, false, 0, false, true>);
+  KFn fn = fp8ZeroYTileK<NW, BN, ST, KFIX, true, false, true, false, false, 0, false, true>;
+  static LF_TLS bool attr = false;
+  if (!attr) { CK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+  pdlLaunch(fn, gr, dim3(128 * NW), smem, p);
 }
 
 template <int NW, int BN, int ST, int KFIX = 0>

@@ -474,6 +474,37 @@ static_assert(LayR3VT::BYTES * 2 <= 232448, "LayR3VT 2 CTAs/SM");
 template <bool E8>
 __global__ void __launch_bounds__(384, 2) tok90R3_pv8tK(const __grid_constant__ R3VtParams p);
 
+// Default-OFF 1-wave 128-CTA 5-WG L=400 QK8+VT8 consumer (AF3_TOK_R400_PV8T=1).
+// Stage layout: [Biases | Ks | VT_SLABs] so SW64/SW128 Bias/K stay 1024-B aligned and SW_NONE VT_SLAB stays >=512-B aligned.
+template <bool B8, bool G8>
+struct LayR400_128E8Pv8t {
+  static constexpr bool compact = B8 && G8;
+  static constexpr int B_STR    = B8 ? 4096 : BIAS_B;
+  static constexpr int B_TSTR   = B8 ? 1024 : (BQ * 16 * 2);
+  static constexpr int B80_STR  = B_STR + B_TSTR;               // 5,120 B (B8) or 10,240 B (B16)
+  static constexpr int K_SZ     = 4096;                         // 64 rows x 64 B (SW64 e4m3 K)
+  static constexpr int K80_SZ   = 5120;                         // 80 rows x 64 B (SW64 e4m3 K)
+  static constexpr int RAW_S    = compact ? (5 * B_STR + K_SZ + VT_SLAB) : (3 * B_STR + 2 * K_SZ + 2 * VT_SLAB);
+  static constexpr int RAW_S80  = compact ? (5 * B80_STR + K80_SZ + 2 * VT_SLAB) : (3 * B80_STR + 2 * K80_SZ + 4 * VT_SLAB);
+  static constexpr int STAGE    = (RAW_S + 1023) & ~1023;       // 28,672 (T,T), 27,648 (T,F), 39,936 (F,*)
+  static constexpr int STAGE80  = (RAW_S80 + 1023) & ~1023;     // 37,888 (T,T), 39,936 (T,F), 55,296 (F,*)
+  static constexpr int QGS      = 2 * STAGE + STAGE80;          // 95,232 B (B8) or 135,168 B (B16)
+  static constexpr int BARS     = QGS + 5 * KV_B;               // 125,952 B (B8) or 165,888 B (B16)
+  static constexpr int BYTES    = BARS + 64;                    // 126,016 B <= 132 KiB (B8) or 165,952 B <= 164 KiB (B16)
+  static constexpr int THREADS  = 640;
+  static_assert(BYTES <= (B8 ? 135168 : 167936), "tok90R400_128E8Pv8tK smem carveout bin");
+  static_assert((STAGE & 1023) == 0 && (STAGE80 & 1023) == 0 && (B_STR & 1023) == 0 && (B80_STR & 1023) == 0 &&
+                (K_SZ & 1023) == 0 && (K80_SZ & 1023) == 0 && (QGS & 1023) == 0,
+                "tok90R400_128E8Pv8tK: SW64/SW128 bases must be 1024-B aligned");
+  static_assert((VT_SLAB & 511) == 0, "tok90R400_128E8Pv8tK: VT_SLAB must be 512-B aligned");
+  static_assert((compact ? (5 * B_STR + K_SZ + VT_SLAB) : (3 * B_STR + 2 * K_SZ + 2 * VT_SLAB)) <= STAGE, "STAGE nB=5/3");
+  static_assert((compact ? (2 * B_STR + 2 * K_SZ + 2 * VT_SLAB) : (3 * B_STR + 2 * K_SZ + 2 * VT_SLAB)) <= STAGE, "STAGE nS=2");
+  static_assert((compact ? (5 * B80_STR + K80_SZ + 2 * VT_SLAB) : (3 * B80_STR + 2 * K80_SZ + 4 * VT_SLAB)) <= STAGE80, "STAGE80 nB=5/3");
+  static_assert((compact ? (2 * B80_STR + 2 * K80_SZ + 4 * VT_SLAB) : (3 * B80_STR + 2 * K80_SZ + 4 * VT_SLAB)) <= STAGE80, "STAGE80 nS=2");
+};
+template <bool B8, bool G8, bool PV8_E5>
+__global__ void __launch_bounds__(640, 1) tok90R400_128E8Pv8tK(const __grid_constant__ R3VtParams p);
+
 // ---- ChatGPT #354 SW128 {48,64,5} + untouched ONES holes + single m64n56k16 / m64n48k16 WGMMA! ----
 struct Lay5s2q {
   static constexpr int NB = 3;

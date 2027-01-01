@@ -294,6 +294,10 @@ inline bool vt8R3On() {
   static const bool on = !(getenv("AF3_TOK_R3_VT8") && !atoi(getenv("AF3_TOK_R3_VT8")));
   return on;
 }
+inline bool tokR400Pv8tOn() {
+  static const bool on = (getenv("AF3_TOK_R400_PV8T") && atoi(getenv("AF3_TOK_R400_PV8T")) != 0);
+  return on;
+}
 inline bool vt8_7wgOn() {
   static const bool on = !(getenv("AF3_TOK_7WG_VT8") && !atoi(getenv("AF3_TOK_7WG_VT8")));
   return on;
@@ -366,6 +370,7 @@ inline bool g8Takes(int n, int samples, int heads) {
 #endif
 }
 
+inline bool tokPv8E5On();
 inline void launchR3Pv8t(const R2TailParams& pt, dim3 grid);
 
 template <int NTILES = 9>
@@ -415,7 +420,7 @@ inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* o
       pdlLaunch(k, grid, dim3(LT::THREADS), (size_t)LT::BYTES, pt);
     };
     if constexpr (NTILES == 7) {
-      if (TOK90_VT8 && apMode == 2 && vt8Takes(n, (int)rows, heads)) {
+      if (TOK90_VT8 && !TOK90_QK8 && apMode == 2 && vt8Takes(n, (int)rows, heads)) {
         TOK90_VT8_RAN = true;
         launchR3Pv8t(pt, grid);
         return;
@@ -457,6 +462,39 @@ inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* o
                               { W, (uint64_t)n, rows }, { W, (uint64_t)n * W },
                               { (uint32_t)D, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
             TOK90_G8_RAN = true;
+          }
+          if (TOK90_VT8 && tokR400Pv8tOn() && n == 400 && (n % 16) == 0 && vt8Takes(n, (int)rows, heads)) {
+            R3VtParams pv{};
+            static_cast<R2TailParams&>(pv) = pt80;
+            const int nT64 = (n + BK - 1) / BK;
+            pv.mvt = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_VT8,
+                             { 128ull, (uint64_t)nT64 * 24ull, (uint64_t)(rows * (size_t)heads) },
+                             { 128ull, (uint64_t)nT64 * (uint64_t)VT_RAW },
+                             { 128u, 24u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
+            pv.vtScale = TOK90_VT8_SCALE;
+            pv.pv8Shift = tokPv8Shift();
+            TOK90_VT8_RAN = true;
+            const bool usePv8E5 = tokPv8E5On() && (pv.pv8Shift == 9.f)
+                                  && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+            auto launchPv8t = [&](auto b8Tag, auto g8Tag, auto e5Tag) {
+              constexpr bool B8 = decltype(b8Tag)::value, G8 = decltype(g8Tag)::value, E5 = decltype(e5Tag)::value;
+              using LP = LayR400_128E8Pv8t<B8, G8>;
+              auto kp = tok90R400_128E8Pv8tK<B8, G8, E5>;
+              static LF_TLS bool readyP = false;
+              if (!readyP) {
+                CK(cudaFuncSetAttribute(kp, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LP::BYTES));
+                readyP = true;
+              }
+              pdlLaunch(kp, dim3(16u, 8u, 1u), dim3(LP::THREADS), (size_t)LP::BYTES, pv);
+            };
+            if (useB8) {
+              if (useG8) { if (usePv8E5) launchPv8t(std::true_type{},  std::true_type{},  std::true_type{});  else launchPv8t(std::true_type{},  std::true_type{},  std::false_type{}); }
+              else       { if (usePv8E5) launchPv8t(std::true_type{},  std::false_type{}, std::true_type{});  else launchPv8t(std::true_type{},  std::false_type{}, std::false_type{}); }
+            } else {
+              if (useG8) { if (usePv8E5) launchPv8t(std::false_type{}, std::true_type{},  std::true_type{});  else launchPv8t(std::false_type{}, std::true_type{},  std::false_type{}); }
+              else       { if (usePv8E5) launchPv8t(std::false_type{}, std::false_type{}, std::true_type{});  else launchPv8t(std::false_type{}, std::false_type{}, std::false_type{}); }
+            }
+            return;
           }
           auto launchE8 = [&](auto b8Tag, auto g8Tag) {
             constexpr bool B8 = decltype(b8Tag)::value, G8 = decltype(g8Tag)::value;
