@@ -347,6 +347,21 @@ inline bool vt8Takes(int n, int samples, int heads) {
   return false;
 #endif
 }
+// Dedicated admission for tok90R400_128E8Pv8tK + split-halfword VT8 producer (even N in [386, 400], e.g. 7ygl N=396).
+// Keeps stock vt8Takes (N % 16 == 0) untouched for the older producer.
+inline bool r400Pv8tTakes(int n, int samples, int heads) {
+#ifdef LF_EF2_BUILD
+  (void)n; (void)samples; (void)heads;
+  return false;
+#else
+  if (samples != 5 || heads != 16 || n < 386 || n > 400 || (n & 1) != 0) return false;
+  if (!hopperKernels() || !tokS192On() || !tokR400Pv8tOn() || !vt8R3On()) return false;
+  static const bool vt8On = !(getenv("AF3_TOK_VT8") && !atoi(getenv("AF3_TOK_VT8")));
+  if (!vt8On) return false;
+  const int sms = tokDeviceSms();
+  return sms >= 128 && tokUseR3_400(n, heads, (size_t)samples, sms) && tokS192ShortOn();
+#endif
+}
 // Single-owner per-job eligibility for #815 u8 sigmoid(gate) between mixTile192PersistK and tok90_{7wg600,6wg2q,5s3q}_pv8tK.
 inline bool g8Takes(int n, int samples, int heads) {
 #ifdef LF_EF2_BUILD
@@ -463,7 +478,7 @@ inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* o
                               { (uint32_t)D, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
             TOK90_G8_RAN = true;
           }
-          if (TOK90_VT8 && tokR400Pv8tOn() && n == 400 && (n % 16) == 0 && vt8Takes(n, (int)rows, heads)) {
+          if (TOK90_VT8 && r400Pv8tTakes(n, (int)rows, heads)) {
             R3VtParams pv{};
             static_cast<R2TailParams&>(pv) = pt80;
             const int nT64 = (n + BK - 1) / BK;

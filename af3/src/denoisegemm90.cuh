@@ -68,7 +68,7 @@ struct ZeroYP {
   unsigned* pvDiag;      // (#1109 v3: fl90::diffHacc8OvfPtr() dedicated per-path mask)
   unsigned forceInf;     // (#1109 v3: AF3_DIFF_HACC8_FORCE_OVF path bitmask)
   uint8_t* vt;           // (VT8: optional e4m3 V^T output buffer written by V-column CTAs in 4x192 QK8)
-  int ntok;              // (VT8: tokens per sample, n % 16 == 0)
+  int ntok;              // (VT8: tokens per sample, even n)
 };
 
 inline bool zyCl12On() {
@@ -5511,7 +5511,7 @@ inline void launchF16Tile192(const half* x, const half* wKMajorPerm32, half* out
 //  being the kernel two back, which the one before waited for before letting dependents start. So nothing waits at the start and
 //  this grid's blocks run beside that kernel's on whatever SMs it leaves free; each block waits for it at its END instead, so
 //  that the kernel after this one, which waits for this grid alone, still finds both finished)
-template <int NW, int BN, int ST, int KFIX = 0, bool BLK = false, bool LATE = false, bool QK8 = false, bool FUSE_RES = false, bool HACC8 = false, int Y8_FMT = 0, bool U1536 = false, bool VT8 = false>
+template <int NW, int BN, int ST, int KFIX = 0, bool BLK = false, bool LATE = false, bool QK8 = false, bool FUSE_RES = false, bool HACC8 = false, int Y8_FMT = 0, bool U1536 = false, bool VT8 = false, bool VT8_FASTDIV = false, bool VT8_VEC32 = false>
 __global__ void __launch_bounds__(128 * NW, 1)
 fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -5520,6 +5520,7 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
   constexpr int BM = 64 * NW, BK = 128, AB = BM * BK, BB = BN * BK, SB = AB + BB;
   static_assert(!VT8 || (NW == 4 && BN == 192 && BLK && QK8 && !LATE && !FUSE_RES && !HACC8 && ST * SB >= 8192),
                 "fp8ZeroYTileK VT8 requires 4x192 BLK QK8 non-LATE non-FUSE_RES non-HACC8 ST*SB>=8192");
+  static_assert((!VT8_FASTDIV && !VT8_VEC32) || VT8, "VT8_FASTDIV and VT8_VEC32 require VT8");
   extern __shared__ __align__(1024) uint8_t sm[];
   uint8_t* sA = sm;
   uint8_t* sB = sm + ST * AB;
@@ -6078,18 +6079,74 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
         const int ntok = p.ntok;
         const int warpId = (wg << 2) | wiw;
         const int rowBase = m0 + warpId * 16;
-        if (rowBase < p.M && vtPtr != nullptr && ntok > 0) {
+        const int mLim = (p.liveM > 0 && p.liveM < p.M) ? p.liveM : p.M;
+        if (rowBase < mLim && vtPtr != nullptr && ntok > 0) {
           const int hBase = (n0 - 2 * p.blkN) / 48;
-          const int sG = rowBase / ntok, tg = rowBase - sG * ntok;
+          const int nHeads = p.blkN / 48;
           const int nT64 = (ntok + 63) >> 6;
-          const int t64 = tg >> 6, g16 = (tg >> 4) & 3;
-          const size_t hStride = (size_t)nT64 * 3072u;
-          const size_t tileBase = ((size_t)sG * (size_t)(p.blkN / 48) + (size_t)hBase) * hStride
-                                + (size_t)t64 * 3072u + (size_t)g16 * 128u;
+          const uint32_t hStride = (uint32_t)nT64 * 3072u;
+          const bool aligned16 = ((ntok & 15) == 0);
           const float al = p.alphaBlk[2];
           const int hiD = g & 1, k = g >> 1;
           const int dOut = lane >> 2, hiDr = dOut >> 2, jr = dOut & 3, kr = lane & 3;
-          const bool zeroTail = (tg + 16 >= ntok) && ((tg & 16) == 0);
+          // Alias aligned16/vec32 tileBase + lane*4 into off0Base to keep GPR count unchanged.
+          uint32_t off0Base = 0u, off1Base = 0u;
+          bool zeroTail = false;
+          const int r0Vt = rowBase + 2 * kr, r1Vt = r0Vt + 8;
+          const bool ok0Vt = (r0Vt < mLim), ok1Vt = (r1Vt < mLim);
+          // AF3_TOK_R400_FASTDIV=1: warp-uniform q = rowBase / 384 (compile-time const) eliminates variable divisions
+          // for 5 samples and 386 <= ntok <= 400 (guaranteed -ntok < r - q*ntok < ntok).
+          const int qi = VT8_FASTDIV ? (int)((uint32_t)rowBase / 384u) : 0;
+          const int qN = VT8_FASTDIV ? (qi * ntok) : 0;
+          int sG = 0, tg = 0;
+          if (aligned16 || VT8_VEC32) {
+            if constexpr (VT8_FASTDIV) {
+              const int dB = rowBase - qN;
+              sG = qi - (int)(dB < 0);
+              tg = dB + (dB < 0 ? ntok : 0);
+            } else {
+              sG = rowBase / ntok;
+              tg = rowBase - sG * ntok;
+            }
+          }
+          // AF3_TOK_R400_VEC32=1: take 32-bit store when tok0 % 16 == 0 and all 16 rows stay in one sample and live extent.
+          const bool useVec32 = aligned16 || (VT8_VEC32 && (tg & 15) == 0 && tg + 16 <= ntok && rowBase + 16 <= mLim);
+          if (useVec32) {
+            const int t64 = tg >> 6, g16 = (tg >> 4) & 3;
+            off0Base = (uint32_t)(sG * nHeads + hBase) * hStride
+                     + (uint32_t)t64 * 3072u + (uint32_t)g16 * 128u + (uint32_t)lane * 4u;
+            zeroTail = (tg + 16 >= ntok) && ((tg & 16) == 0);
+          } else {
+            // Misaligned even N (e.g., 386..398): independent (s, t) per halfword handles cross-sample warps.
+            if (ok0Vt) {
+              int s0, t0;
+              if constexpr (VT8_FASTDIV) {
+                const int d0 = r0Vt - qN;
+                s0 = qi - (int)(d0 < 0);
+                t0 = d0 + (d0 < 0 ? ntok : 0);
+              } else {
+                s0 = r0Vt / ntok;
+                t0 = r0Vt - s0 * ntok;
+              }
+              off0Base = (uint32_t)(s0 * nHeads + hBase) * hStride + (uint32_t)(t0 >> 6) * 3072u
+                       + (uint32_t)(dOut << 4) + (uint32_t)((t0 >> 4) & 3) * 128u
+                       + (uint32_t)((t0 & 6) << 1) + (uint32_t)((t0 & 8) >> 2);
+            }
+            if (ok1Vt) {
+              int s1, t1;
+              if constexpr (VT8_FASTDIV) {
+                const int d1 = r1Vt - qN;
+                s1 = qi - (int)(d1 < 0);
+                t1 = d1 + (d1 < 0 ? ntok : 0);
+              } else {
+                s1 = r1Vt / ntok;
+                t1 = r1Vt - s1 * ntok;
+              }
+              off1Base = (uint32_t)(s1 * nHeads + hBase) * hStride + (uint32_t)(t1 >> 6) * 3072u
+                       + (uint32_t)(dOut << 4) + (uint32_t)((t1 >> 4) & 3) * 128u
+                       + (uint32_t)((t1 & 6) << 1) + (uint32_t)((t1 & 8) >> 2);
+            }
+          }
           uint32_t* sVt = reinterpret_cast<uint32_t*>(sm) + warpId * 128;
           auto q2 = [&](float x, float y) __attribute__((always_inline)) -> uint32_t {
             const __nv_fp8x2_e4m3 e(make_float2(x * al, y * al));
@@ -6123,9 +6180,15 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
             for (int ts = 0; ts < 4; ++ts) {
               const uint32_t outW = sVt[(ts << 5) | (hiDr << 4) | ((jr ^ ts) << 2) | (kr ^ ts)];
               const int q8 = gg * 4 + ts, headOff = q8 / 6, d8 = q8 % 6;
-              uint8_t* dst = vtPtr + tileBase + (size_t)headOff * hStride + (size_t)d8 * 512u + (size_t)lane * 4u;
-              *reinterpret_cast<uint32_t*>(dst) = outW;
-              if (zeroTail) *reinterpret_cast<uint32_t*>(dst + 128) = 0u;
+              const uint32_t hdOff = (uint32_t)headOff * hStride + (uint32_t)d8 * 512u;
+              if (useVec32) {
+                uint8_t* dst = vtPtr + off0Base + hdOff;
+                *reinterpret_cast<uint32_t*>(dst) = outW;
+                if (zeroTail) *reinterpret_cast<uint32_t*>(dst + 128) = 0u;
+              } else {
+                if (ok0Vt) *reinterpret_cast<uint16_t*>(vtPtr + off0Base + hdOff) = (uint16_t)(outW & 0xffffu);
+                if (ok1Vt) *reinterpret_cast<uint16_t*>(vtPtr + off1Base + hdOff) = (uint16_t)(outW >> 16);
+              }
             }
             if (gg < 5) __syncwarp();
           }
@@ -6347,6 +6410,10 @@ inline void launchFp8ZeroYTileBlkQk8Vt8(const uint8_t* x8, const uint8_t* w8Perm
   static_assert(smem <= 232448, "fp8ZeroYTileK VT8 smem");
   static_assert(ST * (BM + BN) * BK >= 8192, "fp8ZeroYTileK VT8 sVt scratch");
   const int lm = (liveM > 0 && liveM < M) ? liveM : M;
+  if (ntok <= 0 || (ntok & 1) != 0) {
+    fprintf(stderr, "denoisegemm90: launchFp8ZeroYTileBlkQk8Vt8 requires even ntok > 0 (got %d)\n", ntok);
+    lfExit(1);
+  }
   if (tri90::diffHacc8Active(lm)) {
     fprintf(stderr, "denoisegemm90: launchFp8ZeroYTileBlkQk8Vt8 called with HACC8 active (liveM=%d)\n", lm);
     lfExit(1);
@@ -6360,11 +6427,24 @@ inline void launchFp8ZeroYTileBlkQk8Vt8(const uint8_t* x8, const uint8_t* w8Perm
   p.vt = vt; p.ntok = ntok;
   for (int q = 0; q < N / blkN && q < 4; ++q) p.alphaBlk[q] = alphaBlk[q];
   const dim3 gr((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN));
-  using KFn = decltype(&fp8ZeroYTileK<NW, BN, ST, KFIX, true, false, true, false, false, 0, false, true>);
-  KFn fn = fp8ZeroYTileK<NW, BN, ST, KFIX, true, false, true, false, false, 0, false, true>;
-  static LF_TLS bool attr = false;
-  if (!attr) { CK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
-  pdlLaunch(fn, gr, dim3(128 * NW), smem, p);
+  static const bool fastDivEnv = getenv("AF3_TOK_R400_FASTDIV") && atoi(getenv("AF3_TOK_R400_FASTDIV")) != 0;
+  static const bool vec32Env = getenv("AF3_TOK_R400_VEC32") && atoi(getenv("AF3_TOK_R400_VEC32")) != 0;
+  const bool useFastDiv = fastDivEnv && (ntok >= 386 && ntok <= 400 && lm == 5 * ntok);
+  auto launch = [&](auto fdTag, auto v32Tag) {
+    constexpr bool FD = decltype(fdTag)::value, V32 = decltype(v32Tag)::value;
+    using KFn = decltype(&fp8ZeroYTileK<NW, BN, ST, KFIX, true, false, true, false, false, 0, false, true, FD, V32>);
+    KFn fn = fp8ZeroYTileK<NW, BN, ST, KFIX, true, false, true, false, false, 0, false, true, FD, V32>;
+    static LF_TLS bool attr = false;
+    if (!attr) { CK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+    pdlLaunch(fn, gr, dim3(128 * NW), smem, p);
+  };
+  if (useFastDiv) {
+    if (vec32Env) launch(std::true_type{}, std::true_type{});
+    else          launch(std::true_type{}, std::false_type{});
+  } else {
+    if (vec32Env) launch(std::false_type{}, std::true_type{});
+    else          launch(std::false_type{}, std::false_type{});
+  }
 }
 
 template <int NW, int BN, int ST, int KFIX = 0>
