@@ -6113,6 +6113,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
       GridWideBias gridWideBias;
 #endif
+#if defined(LF_TRIATTN_CROSSQK_SM80) && LF_TRIATTN_CROSSQK_SM80
+      crossqk_sm80::LayerScope crossQkLayerScope;
+#endif
 #if LF_GRID_STRIP12_HOST
       for (size_t sIdx = stripActive ? 0 : (size_t)glo;
            stripActive ? (sIdx < stripSched.size()) : (sIdx < (size_t)ghi);
@@ -7132,6 +7135,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #else
       if (lean) releaseScratch({ "grid.qkvg", "grid.gathered", "grid.kv8", "attn.vt8", "grid.sp." });
 #endif
+#if defined(LF_TRIATTN_CROSSQK_SM80) && LF_TRIATTN_CROSSQK_SM80
+      if (lean) releaseScratch({ "crossqk." });
+#endif
       if (mg::splitting(pair)) mg::exchange(tr, n, C, PAIR16 ? 2 : 4, n, 1);
       return;
     }
@@ -7922,6 +7928,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
 #if LF_DEAD_QK_HEADS && defined(LF_AF3_MAIN_TU)
   bool deadPComputed = false, deadPUnavailable = false;
+#endif
+#if defined(LF_TRIATTN_CROSSQK_SM80) && LF_TRIATTN_CROSSQK_SM80
+  crossqk_sm80::LayerScope crossQkLayerScope2;
 #endif
   for (size_t r0 = glo, rows; r0 < (size_t)ghi; r0 += rows) {
 #if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0) && defined(LF_AF3_MAIN_TU)
@@ -10697,6 +10706,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     mx8w12::FUSE_GOUT = {};
 #endif
     if (releaseBetween) releaseScratch({ "grid." });
+#if defined(LF_TRIATTN_CROSSQK_SM80) && LF_TRIATTN_CROSSQK_SM80
+    if (releaseBetween) releaseScratch({ "crossqk." });
+#endif
   }
   if (!transDone) {
     if (mg::splitting(pair)) {       // (multi-GPU: this rank's rows, then the others')
