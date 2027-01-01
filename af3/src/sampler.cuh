@@ -251,6 +251,18 @@ __global__ void eulerK(float* x, const float* noisy, const float* denoised, floa
 #else
 ;
 #endif
+// Restart DPM-Solver++ 2M multistep history (w=0, plain exponential step, 0 extra NFE)
+// across denoiser precision or churn regime boundaries (pure host-side, 0 device code):
+//   0: off (default, exact parent behavior)
+//   1: restart (w=0) when step16(step) != step16(step - 1) (8->16 / 16->8 switch)
+//   2: also restart (w=0) when gamma0 != 0 and churn flips across gammaMin
+//   3: churn-only restart (w=0) when gamma0 != 0 and churn flips across gammaMin (no 8->16 restart)
+#ifndef LF_ALGO_MS_RESTART
+#define LF_ALGO_MS_RESTART 0
+#endif
+#if LF_ALGO_MS_RESTART < 0 || LF_ALGO_MS_RESTART > 3
+#error "LF_ALGO_MS_RESTART must be 0, 1, 2, or 3"
+#endif
 #ifndef LF_DIFF_LOW16_LOOP
 #define LF_DIFF_LOW16_LOOP 0
 #endif
@@ -1517,6 +1529,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   int phiWCnt = 0, phiChurnOff = 0, phiTermW0 = 0;
   double phiWSum = 0.0, phiWMin = 1e30, phiWMax = -1e30;
 #endif
+#if LF_ALGO_MS_RESTART
+  int msRestartPrec = 0, msRestartChurn = 0;
+#endif
   for (int step = 1; step <= steps; ++step) {
     double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
     // Zero nominal churn stays zero after tHat is rounded to float32.
@@ -1547,6 +1562,17 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     // log sigma; the first step, and any whose levels do not fall, is the plain exponential step (w 0)
     double w = 0;
     if (opt.multistep && step > 1 && tHat < opt.multistepBelow) {
+#if LF_ALGO_MS_RESTART
+      const bool msPrecSwitch = (LF_ALGO_MS_RESTART == 1 || LF_ALGO_MS_RESTART == 2) &&
+                                (step16(step) != step16(step - 1));
+      const bool msChurnFlip = (LF_ALGO_MS_RESTART == 2 || LF_ALGO_MS_RESTART == 3) &&
+                               (gamma0 != 0.0) &&
+                               ((level <= gammaMin) != (levels[step - 1] <= gammaMin));
+      if (msPrecSwitch) ++msRestartPrec;
+      if (msChurnFlip) ++msRestartChurn;
+      if (!msPrecSwitch && !msChurnFlip)
+#endif
+      {
       const double h = std::log(tHat / level), hPrev = std::log(tHats[step - 2] / tHat);
 #if LF_ALGO_PHI_TAPER
       if (opt.termW0Sigma > 0.0 && level <= opt.termW0Sigma) {
@@ -1603,6 +1629,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       // (so is any whose w would reach 1: churn makes it 5 at 200 steps, which diverges, and a last step to 0 infinite)
       if (h > 0 && h < 2 * hPrev) w = h / (2 * hPrev);
 #endif
+      }
     }
     if (opt.multistep)
       multistepK<<<blocks(atoms * ns), 256, 0, STREAM>>>(dX, dNoisy, d, dPrev, dMask, dC,
@@ -1619,6 +1646,11 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             phiWCnt > 0 ? phiWSum / phiWCnt : 0.0,
             phiWCnt > 0 ? phiWMin : 0.0,
             phiWCnt > 0 ? phiWMax : 0.0);
+#endif
+#if LF_ALGO_MS_RESTART
+  if (opt.multistep)
+    printf("[algo-ms-restart] mode=%d prec_restarts=%d churn_restarts=%d\n",
+           LF_ALGO_MS_RESTART, msRestartPrec, msRestartChurn);
 #endif
   return download(dX, all3);
 }
