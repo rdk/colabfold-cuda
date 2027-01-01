@@ -1455,6 +1455,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             if (p8Step == 1 && !triContractTN8Scaled(np8, cs8, C, alpha, cA, cB, reinterpret_cast<uint8_t*>(pb), mC, p8Slot, p8WithAmax, true, n)) p8Step = 0;
             if (p8Step == 1) tci8::warm(np8, cs8, C, mC, p8Slot, n);
             triContractTN(np8, cs8, C, alpha, cA, cB, pb, true, n, false, mC);
+            if (p8Step == 1 && tci8::p0On() > 0) tci8::measureP0(np8, cs8, C, n, inA8, inB8, pb, p8Slot, alpha);
           }
           if (!outgoing) tin90::stLateIs(5);
           if (fuseTin8) {
@@ -1470,7 +1471,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                            W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                            Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, n, np8);
           const bool p8Ran = tout90::PROD_P8.ran;
-          if (p8Step == 2) tci8::learn(p8Slot, tinAble, tout90::PROD_P8.i8Able);     // (pass 1 only)
+          if (p8Step == 2 || (tci8::p0On() > 0 && p8Step == 1)) tci8::learn(p8Slot, tinAble, tout90::PROD_P8.i8Able);     // (pass measPass)
           tout90::PROD_P8 = {};
           tout90::E8_WANT = false;
           if (p8Step == 1 && p8Ran) triP8().pass0Ran[p8Slot] = true;

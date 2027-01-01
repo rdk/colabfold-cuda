@@ -2626,7 +2626,7 @@ static int foldMain(int argc, char** argv) {
         const bool last = c0 + k + 1 == runs.size();
         const bool consumeHere = !useConfGraph && last && lastGroup;
         if (useConfGraph && k == 0) SCRATCH_ASKED.clear();
-        const int confCapK = (useConfP8 && tci8::measuring()) ? 2 : 1;
+        const int confCapK = (useConfP8 && tci8::measuring() && tci8::measPass() >= 1) ? 2 : 1;
         if (useConfGraph && k >= confCapK && !confGraph && !confGraphFailed && sizeScratchForCapture()) {
           cudaGraph_t cg;
           CONF_DEFER = &confSlots[k];
