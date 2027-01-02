@@ -2347,7 +2347,7 @@ inline void pdcLaunchAdd(__nv_bfloat16* dst, const __nv_bfloat16* d, float beta,
                          size_t n, cudaStream_t s) {
   if (n == 0) return;
   unsigned g = (unsigned)((n + 2047) / 2048);
-  if (fabsf(beta - 1.f) < 1e-5f) pdcAddBf16K<<<g, 256, 0, s>>>(dst, d, n);
+  if (beta == 1.f) pdcAddBf16K<<<g, 256, 0, s>>>(dst, d, n);
   else pdcAddScaledBf16K<<<g, 256, 0, s>>>(dst, d, beta, n);
 }
 
@@ -2422,8 +2422,8 @@ inline int pdcJobFlag(const char* a) {
       fprintf(stderr, "invalid %s (expected finite value in (0, 2])\n", a);
       return -1;
     }
-    if (fabsf(v - g_pdc.beta) > 1e-6f) {
-      fprintf(stderr, "%s: server started with --dcache-beta=%.4g\n", a, g_pdc.beta);
+    if (v != g_pdc.beta) {
+      fprintf(stderr, "%s: server started with --dcache-beta=%.9g\n", a, g_pdc.beta);
       return -1;
     }
     return 1;
@@ -2576,6 +2576,7 @@ LF_ONCE_EF2T void foldingTrunk(int T, int C, const float* zInitP, float* z, int 
     __nv_bfloat16* pdcZPrev = pdcReady ? scratch<__nv_bfloat16>("trunk.pdc.zprev", (size_t)P * C) : nullptr;
     __nv_bfloat16* pdcDz    = pdcReady ? scratch<__nv_bfloat16>("trunk.pdc.dz",    (size_t)P * C) : nullptr;
     bool pdcValid = false;
+    int pdcFullTrunks = 0;
 #endif
     for (int loop = 0; loop < loops; ++loop) {
       if (loop > 0 && EF2_PASS_MSA) EF2_PASS_MSA(const_cast<float*>(zInitP), loop);   // (pass 0's: before the trunk)
@@ -2652,6 +2653,7 @@ LF_ONCE_EF2T void foldingTrunk(int T, int C, const float* zInitP, float* z, int 
         const bool wantZ = (!zLoop || loop == loops - 1);
         const bool runFull = !pdcValid || ((g_pdc.runMask >> loop) & 1u) != 0;
         if (runFull) {
+          ++pdcFullTrunks;
           CK(cudaMemcpyAsync(pdcZPrev, p16Buf, nPdc * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, STREAM));
           trunkBlocks(z, mask, T, C, "blocks", 0, blocksN, true, wantZ);
           if (loop < loops - 1) {
@@ -2667,6 +2669,14 @@ LF_ONCE_EF2T void foldingTrunk(int T, int C, const float* zInitP, float* z, int 
       trunkBlocks(z, mask, T, C, "blocks", 0, blocksN, p16 && blocksN > 0, !zLoop || loop == loops - 1);
       if (check) checkOracle(("pass " + std::to_string(loop) + " trunk out").c_str(), z, P * C, "o/loop" + std::to_string(loop) + "/out");
     }
+#if LF_EF2_PASS_DCACHE && defined(LF_EF2_MAIN_TU)
+    if (g_pdc.enabled) {
+      const char* fb = !pdcReady ? (g_pdc.suppress ? " (fallback: retry)" : capturingNow() ? " (fallback: graph)" : " (fallback: memory/path)") : "";
+      fprintf(stderr, "dcache %s: %d/%d full trunks (%d replayed)%s\n",
+              g_pdc.modeName, pdcReady ? pdcFullTrunks : loops, loops,
+              pdcReady ? (loops - pdcFullTrunks) : 0, fb);
+    }
+#endif
     const bool p16Coda = p16 && codaBlocks > 0;
     for (size_t r0 = 0; r0 < P; r0 += chunk) {          // the readout, a chunk of rows at a time, in place
       size_t r = std::min(chunk, P - r0);

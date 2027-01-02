@@ -671,6 +671,11 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     mem("before the sharded trunk"); mg::segmentReport("before the sharded trunk");
     EF2_MG_SINPUTS = sInputs; EF2_MG_SI = Si;      // (the full model's alignment encoder: mgtrunk.cuh)
     z = shardedTrunkEf2(T, C, passes, seed, opts);         // (this rank's rows, bf16, indexed by the global pair: EF2_ZS)
+#if LF_EF2_PASS_DCACHE
+    if (g_pdc.enabled && !warm)
+      fprintf(stderr, "dcache %s: %d/%d full trunks (0 replayed) (fallback: row-split)\n",
+              g_pdc.modeName, passes, passes);
+#endif
     zOwned = false;
     if (world > 1) say("trunk across %d GPUs\n", world);
   } else foldingTrunk(T, C, zi, z, passes, check, lmZ, seed, lmHost, check,
