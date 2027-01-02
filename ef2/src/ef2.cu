@@ -399,6 +399,18 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   // on a card short of room z_init is streamed (ZINIT_STREAM): the language model's pair is never made whole
   const bool parcae = parcaeRecycle();           // (the released models keep the language model's pair: their loop reads it)
   if (mg::WORLD > 1 && warm) return 0;          // (no warm-up fold: the ranks meet at every collective of the real one)
+#if LF_EF2_PASS_DCACHE
+  if (g_pdc.enabled && !warm) {
+    const int pEff = resolveTrunkPasses(
+        o.passes, !oracle.empty(), warm, M.has("meta/loops"),
+        M.has("meta/loops") ? (int)M.meta("meta/loops") : 0, parcaeRecycle());
+    if (pEff != 21) {
+      fprintf(stderr, "--dcache requires 21 trunk passes (got %d)\n", pEff);
+      if (hidden) { CK(cudaFree(hidden)); hidden = nullptr; }
+      return 1;
+    }
+  }
+#endif
   // The idle tower's bytes are room the fold may have. Held as codes (6.35 GB of ESM-C 6B) it is read by nothing once the
   // language model has run, so where the fast bf16 trunk's footprint (6x the f32 pair: ef2Pair16) misses the room by less
   // than that, the fold counts them and the tower leaves the card after the language model (read back at the next fold's
@@ -666,6 +678,13 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
 #if LF_EF2_TRANS12 || LF_EF2_TRANS89_PC || LF_EF2_TRIOUT89
   {
     if (retryProjections(split)) {
+#if LF_EF2_PASS_DCACHE
+      struct PdcSuppress {
+        bool& f; bool was;
+        explicit PdcSuppress(bool& x) : f(x), was(x) { f = true; }
+        ~PdcSuppress() { f = was; }
+      } pdcGuard(g_pdc.suppress);
+#endif
       if (mg::RANK == 0) fprintf(stderr, "warning: EF2 projection overflowed, folding trunk again with float sums\n");
 #if LF_EF2_TRIPROD8H_PROD8_SM89
       prodCalState().reset();
@@ -1181,6 +1200,9 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;   // stay up, folding each job dropped there
     else if (int r = inputsWindowFlag(argv[i])) { if (r < 0) return 1; }  // --inputs-window=128: biohub's (the default); 0: dense
     else if (int r = msaDrawFlag(argv[i])) { if (r < 0) return 1; }                                  // --msa-draw=slot|native (msa.cuh)
+#if LF_EF2_PASS_DCACHE
+    else if (int r = pdcFlag(argv[i])) { if (r < 0) return 1; }
+#endif
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
   }
   if (!loadPairPath.empty() && !serveDir.empty()) {
@@ -1312,6 +1334,14 @@ static int foldMain(int argc, char** argv) {
   auto tCtx = std::chrono::steady_clock::now();
   const bool serverPasses = (passes > 0);
   passes = resolvedDefaultPasses(passes, defaults, parcaeRecycle(), RUN_DEFAULT_PASSES);
+#if LF_EF2_PASS_DCACHE
+  if (g_pdc.enabled) {
+    if (!FAST) { fprintf(stderr, "--dcache is incompatible with --f32\n"); return 1; }
+    if (mg::WORLD > 1) { fprintf(stderr, "--dcache requires single-GPU folding (mg::WORLD == 1)\n"); return 1; }
+    if (processSettingsHeld().approx < 2) { fprintf(stderr, "--dcache needs --approx=2: it allows experimental pass residual caching\n"); return 1; }
+    if (passes != 0 && passes != 21) { fprintf(stderr, "--dcache requires 21 trunk passes (got %d)\n", passes); return 1; }
+  }
+#endif
   if (savePlm && (mg::WORLD > 1 || !serveDir.empty() || out == "/dev/null")) {
     fprintf(stderr, "--save-plm-embeddings requires one local ESMFold2 job\n");
     return 1;
@@ -1431,6 +1461,9 @@ static int foldMain(int argc, char** argv) {
         }
         else if (f == "--profile") j.profile = true;
         else if (int p = jobPrecisionFlag(f, !FAST)) { if (p < 0) return 1; }   // (--f32 as the server's; common.cuh)
+#if LF_EF2_PASS_DCACHE
+        else if (int p = pdcJobFlag(f.c_str())) { if (p < 0) return 1; }
+#endif
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --seed, --steps, --samples, "
                           "--passes, --defaults, --msa-draw, inference and sampler options, --frames, --inputs-window, --save-embeddings, --embeddings-only, "
@@ -1439,6 +1472,12 @@ static int foldMain(int argc, char** argv) {
         }
       }
       if (jobDefaults && !jobPasses && !serverPasses) j.passes = resolvedDefaultPasses(0, true, parcaeRecycle(), RUN_DEFAULT_PASSES);
+#if LF_EF2_PASS_DCACHE
+      if (g_pdc.enabled && j.passes != 0 && j.passes != 21) {
+        fprintf(stderr, "--dcache requires 21 trunk passes (got %d)\n", j.passes);
+        return 1;
+      }
+#endif
       if (!j.loadPairPath.empty() && (j.saveEmbeddings || j.embeddingsOnly)) { fprintf(stderr, "--load-pair-embedding cannot be combined with --save-embeddings or --embeddings-only\n"); return 1; }
       if (j.saveEmbeddings && (!FRAMES_DIR.empty() || outStem(j.out) == "/dev/null")) { fprintf(stderr, "embedding export requires an output prefix and no --frames\n"); return 1; }
       if (j.embeddingsOnly && j.options.confidenceMode != lf::ConfidenceMode::Full) {

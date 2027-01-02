@@ -2244,6 +2244,207 @@ inline bool ef2Pair16(int L, int C) {
   static const bool hopper = hopperKernels();
   return pairFitsTimes((size_t)L * L, C, hopper ? 6 : LF_EF2_ROOM);
 }
+
+#ifndef LF_EF2_PASS_DCACHE
+#define LF_EF2_PASS_DCACHE 0
+#endif
+#if LF_EF2_PASS_DCACHE != 0 && LF_EF2_PASS_DCACHE != 1
+#error "LF_EF2_PASS_DCACHE must be 0 or 1"
+#endif
+#if LF_EF2_PASS_DCACHE && defined(LF_EF2_MAIN_TU)
+__global__ void pdcSubBf16K(__nv_bfloat16* __restrict__ dst,
+                            const __nv_bfloat16* __restrict__ a,
+                            const __nv_bfloat16* __restrict__ b, size_t n)
+#if LF_OWN(0)
+{
+  size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
+  if (i >= n) return;
+  const bool aligned = (((uintptr_t)dst | (uintptr_t)a | (uintptr_t)b) & 15u) == 0;
+  if (aligned && i + 7 < n) {
+    uint4 va = *reinterpret_cast<const uint4*>(a + i);
+    uint4 vb = *reinterpret_cast<const uint4*>(b + i);
+    uint4 vd;
+    const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&va);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&vb);
+    __nv_bfloat162* d2 = reinterpret_cast<__nv_bfloat162*>(&vd);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) d2[k] = __hsub2(a2[k], b2[k]);
+    *reinterpret_cast<uint4*>(dst + i) = vd;
+  } else {
+    size_t end = n < i + 8 ? n : i + 8;
+    for (size_t j = i; j < end; ++j) dst[j] = __hsub(a[j], b[j]);
+  }
+}
+#else
+;
+#endif
+
+__global__ void pdcAddBf16K(__nv_bfloat16* __restrict__ dst,
+                            const __nv_bfloat16* __restrict__ d, size_t n)
+#if LF_OWN(0)
+{
+  size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
+  if (i >= n) return;
+  const bool aligned = (((uintptr_t)dst | (uintptr_t)d) & 15u) == 0;
+  if (aligned && i + 7 < n) {
+    uint4 va = *reinterpret_cast<const uint4*>(dst + i);
+    uint4 vb = *reinterpret_cast<const uint4*>(d + i);
+    uint4 vd;
+    const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&va);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&vb);
+    __nv_bfloat162* d2 = reinterpret_cast<__nv_bfloat162*>(&vd);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) d2[k] = __hadd2(a2[k], b2[k]);
+    *reinterpret_cast<uint4*>(dst + i) = vd;
+  } else {
+    size_t end = n < i + 8 ? n : i + 8;
+    for (size_t j = i; j < end; ++j) dst[j] = __hadd(dst[j], d[j]);
+  }
+}
+#else
+;
+#endif
+
+__global__ void pdcAddScaledBf16K(__nv_bfloat16* __restrict__ dst,
+                                  const __nv_bfloat16* __restrict__ d, float beta, size_t n)
+#if LF_OWN(0)
+{
+  size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
+  if (i >= n) return;
+  const bool aligned = (((uintptr_t)dst | (uintptr_t)d) & 15u) == 0;
+  if (aligned && i + 7 < n) {
+    uint4 va = *reinterpret_cast<const uint4*>(dst + i);
+    uint4 vb = *reinterpret_cast<const uint4*>(d + i);
+    uint4 vd;
+    const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&va);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&vb);
+    __nv_bfloat162* d2 = reinterpret_cast<__nv_bfloat162*>(&vd);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      float2 fa = __bfloat1622float2(a2[k]);
+      float2 fb = __bfloat1622float2(b2[k]);
+      d2[k] = __floats2bfloat162_rn(fa.x + beta * fb.x, fa.y + beta * fb.y);
+    }
+    *reinterpret_cast<uint4*>(dst + i) = vd;
+  } else {
+    size_t end = n < i + 8 ? n : i + 8;
+    for (size_t j = i; j < end; ++j)
+      dst[j] = __float2bfloat16_rn(__bfloat162float(dst[j]) + beta * __bfloat162float(d[j]));
+  }
+}
+#else
+;
+#endif
+
+inline void pdcLaunchSub(__nv_bfloat16* dst, const __nv_bfloat16* a, const __nv_bfloat16* b,
+                         size_t n, cudaStream_t s) {
+  if (n == 0) return;
+  unsigned g = (unsigned)((n + 2047) / 2048);
+  pdcSubBf16K<<<g, 256, 0, s>>>(dst, a, b, n);
+}
+
+inline void pdcLaunchAdd(__nv_bfloat16* dst, const __nv_bfloat16* d, float beta,
+                         size_t n, cudaStream_t s) {
+  if (n == 0) return;
+  unsigned g = (unsigned)((n + 2047) / 2048);
+  if (fabsf(beta - 1.f) < 1e-5f) pdcAddBf16K<<<g, 256, 0, s>>>(dst, d, n);
+  else pdcAddScaledBf16K<<<g, 256, 0, s>>>(dst, d, beta, n);
+}
+
+struct PdCacheState {
+  bool enabled = false;
+  bool suppress = false;
+  uint32_t runMask = 0x1fffffu;
+  float beta = 1.f;
+  const char* modeName = "off";
+};
+inline PdCacheState g_pdc;
+
+inline uint32_t pdcBits(std::initializer_list<int> ps) {
+  uint32_t m = 0;
+  for (int p : ps) if (p >= 0 && p < 32) m |= (1u << p);
+  return m;
+}
+
+inline bool pdcParseFloat(const char* s, float lo, float hi, float& out) {
+  if (!s || !*s) return false;
+  char* end = nullptr;
+  float v = strtof(s, &end);
+  if (end == s || *end != '\0' || !std::isfinite(v) || v <= lo || v > hi) return false;
+  out = v;
+  return true;
+}
+
+// Tri-state flag parser matching inputsWindowFlag/msaDrawFlag:
+//   0 = not a --dcache* flag, 1 = parsed OK, -1 = invalid (single stderr message, g_pdc unchanged).
+inline int pdcFlag(const char* a) {
+  if (!strncmp(a, "--dcache-beta=", 14)) {
+    float v = 1.f;
+    if (!pdcParseFloat(a + 14, 0.f, 2.f, v)) {
+      fprintf(stderr, "invalid %s (expected finite value in (0, 2])\n", a);
+      return -1;
+    }
+    g_pdc.beta = v;
+    return 1;
+  }
+  const char* v = nullptr;
+  if (!strcmp(a, "--dcache")) v = "dc3";
+  else if (!strncmp(a, "--dcache=", 9)) v = a + 9;
+  else return 0;
+  if (!strcmp(v, "0") || !strcmp(v, "off")) {
+    g_pdc.enabled = false;
+    g_pdc.runMask = 0x1fffffu;
+    g_pdc.beta = 1.f;
+    g_pdc.modeName = "off";
+    return 1;
+  }
+  if (!strcmp(v, "dc3")) {
+    g_pdc.enabled = true;
+    g_pdc.runMask = pdcBits({0, 1, 2, 5, 8, 11, 14, 17, 19, 20});
+    g_pdc.modeName = "dc3";
+    return 1;
+  }
+  if (!strcmp(v, "geomJ")) {
+    g_pdc.enabled = true;
+    g_pdc.runMask = pdcBits({0, 1, 2, 3, 6, 10, 15, 20});
+    g_pdc.modeName = "geomJ";
+    return 1;
+  }
+  fprintf(stderr, "invalid --dcache=%s (expected off, dc3, or geomJ)\n", v);
+  return -1;
+}
+
+// Per-job check in --serve mode: never mutate server-wide g_pdc; accept only identical settings.
+inline int pdcJobFlag(const char* a) {
+  if (!strncmp(a, "--dcache-beta=", 14)) {
+    float v = 1.f;
+    if (!pdcParseFloat(a + 14, 0.f, 2.f, v)) {
+      fprintf(stderr, "invalid %s (expected finite value in (0, 2])\n", a);
+      return -1;
+    }
+    if (fabsf(v - g_pdc.beta) > 1e-6f) {
+      fprintf(stderr, "%s: server started with --dcache-beta=%.4g\n", a, g_pdc.beta);
+      return -1;
+    }
+    return 1;
+  }
+  const char* v = nullptr;
+  if (!strcmp(a, "--dcache")) v = "dc3";
+  else if (!strncmp(a, "--dcache=", 9)) v = a + 9;
+  else return 0;
+  const bool wantOff = (!strcmp(v, "0") || !strcmp(v, "off"));
+  const bool validMode = wantOff || !strcmp(v, "dc3") || !strcmp(v, "geomJ");
+  if (!validMode) {
+    fprintf(stderr, "invalid --dcache=%s (expected off, dc3, or geomJ)\n", v);
+    return -1;
+  }
+  if ((wantOff && !g_pdc.enabled) || (!wantOff && g_pdc.enabled && !strcmp(v, g_pdc.modeName)))
+    return 1;
+  fprintf(stderr, "%s: server started with --dcache=%s - start one with %s for this fold\n",
+          a, g_pdc.modeName, a);
+  return -1;
+}
+#endif
 LF_ONCE_EF2T void trunkBlocks(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to,
                         bool p16In = false, bool p16Out = true, const char* buf = "ef2.p16")
 #if LF_BODY_EF2T
@@ -2369,6 +2570,13 @@ LF_ONCE_EF2T void foldingTrunk(int T, int C, const float* zInitP, float* z, int 
 #endif
     size_t chunk = std::min<size_t>(P, ((size_t)64 << 20) / (4 * (size_t)C));
     float* xn = scratch<float>("trunk.xn", chunk * C); float* y = scratch<float>("trunk.y", chunk * C);
+#if LF_EF2_PASS_DCACHE && defined(LF_EF2_MAIN_TU)
+    const bool pdcReady = g_pdc.enabled && !g_pdc.suppress && p16 && blocksN > 0 && loops == 21 && !capturingNow()
+        && roomFor((size_t)P * C * 4 + (512ull << 20), {"trunk.pdc.zprev", "trunk.pdc.dz"});
+    __nv_bfloat16* pdcZPrev = pdcReady ? scratch<__nv_bfloat16>("trunk.pdc.zprev", (size_t)P * C) : nullptr;
+    __nv_bfloat16* pdcDz    = pdcReady ? scratch<__nv_bfloat16>("trunk.pdc.dz",    (size_t)P * C) : nullptr;
+    bool pdcValid = false;
+#endif
     for (int loop = 0; loop < loops; ++loop) {
       if (loop > 0 && EF2_PASS_MSA) EF2_PASS_MSA(const_cast<float*>(zInitP), loop);   // (pass 0's: before the trunk)
       if (p16Lm) {
@@ -2438,6 +2646,24 @@ LF_ONCE_EF2T void foldingTrunk(int T, int C, const float* zInitP, float* z, int 
               z + r0 * C, y, F("recycle/decay"), r, C, (p16 && blocksN > 0) ? p16Buf + r0 * C : nullptr);
       }
       if (check) checkOracle(("pass " + std::to_string(loop) + " trunk in").c_str(), z, P * C, "o/loop" + std::to_string(loop) + "/in");
+#if LF_EF2_PASS_DCACHE && defined(LF_EF2_MAIN_TU)
+      if (pdcReady && loop >= 0 && loop < 32) {
+        const size_t nPdc = (size_t)P * C;
+        const bool wantZ = (!zLoop || loop == loops - 1);
+        const bool runFull = !pdcValid || ((g_pdc.runMask >> loop) & 1u) != 0;
+        if (runFull) {
+          CK(cudaMemcpyAsync(pdcZPrev, p16Buf, nPdc * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, STREAM));
+          trunkBlocks(z, mask, T, C, "blocks", 0, blocksN, true, wantZ);
+          if (loop < loops - 1) {
+            pdcLaunchSub(pdcDz, p16Buf, pdcZPrev, nPdc, STREAM);
+            pdcValid = true;
+          }
+        } else {
+          pdcLaunchAdd(p16Buf, pdcDz, g_pdc.beta, nPdc, STREAM);
+          if (wantZ) ef2FromBf16K<<<blocks((nPdc & 3) == 0 ? (nPdc >> 2) : nPdc), 256, 0, STREAM>>>(p16Buf, z, nPdc);
+        }
+      } else
+#endif
       trunkBlocks(z, mask, T, C, "blocks", 0, blocksN, p16 && blocksN > 0, !zLoop || loop == loops - 1);
       if (check) checkOracle(("pass " + std::to_string(loop) + " trunk out").c_str(), z, P * C, "o/loop" + std::to_string(loop) + "/out");
     }
