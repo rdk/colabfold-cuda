@@ -702,8 +702,8 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
             if (nvf4PlanOk && ncCand >= contr_fp8_sm12::CONTR_FP8_MIN_N &&
                 (ncCand & 15) == 0 && (size_t)ncCand * (size_t)ncCand == ps) {
               const int kPadCand = (ncCand + 63) & ~63;
-              const size_t abOne = ((size_t)cH * (size_t)ncCand * (size_t)(kPadCand >> 1) + 255u) & ~255u;
-              const size_t sfOne = ((size_t)cH * contr_fp8_sm12::sfSize128x4(ncCand, kPadCand >> 4) + 255u) & ~255u;
+              const size_t abOne = ((size_t)cH * (size_t)ncCand * (size_t)(kPadCand >> 1) + 255u) & ~(size_t)255;
+              const size_t sfOne = ((size_t)cH * contr_fp8_sm12::sfSize128x4(ncCand, kPadCand >> 4) + 255u) & ~(size_t)255;
               if (2u * (abOne + sfOne) <= ws->bankBytes) {
                 uint8_t* a4 = reinterpret_cast<uint8_t*>(ws->bankA);
                 uint8_t* b4 = a4 + abOne;

@@ -28,6 +28,9 @@
 #ifndef LF_RFD4P_TRIIN8_NVF4_SM12
 #define LF_RFD4P_TRIIN8_NVF4_SM12 0
 #endif
+#if LF_RFD4P_TRIIN8_NVF4_SM12
+#include <cublasLt.h>
+#endif
 #if LF_RFD4P_TRIIN8_NVF4_SM12 < 0 || LF_RFD4P_TRIIN8_NVF4_SM12 > 1
 #error "LF_RFD4P_TRIIN8_NVF4_SM12 must be 0 or 1"
 #endif

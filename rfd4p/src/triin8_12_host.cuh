@@ -87,7 +87,7 @@ inline const triin8_12::PackedW* triIn8_12Weights(int dev, const std::string& pr
       return false;
     }
     ++MEM_GEN;
-#if LF_RFD4P_TRIIN8_NVF4_SM12
+#if LF_RFD4P_TRIIN8_NVF4_SM12 && defined(CUBLAS_VER_MAJOR) && (CUBLAS_VER_MAJOR >= 13)
     if (triin8_12::readyNvf4(capturing)) {
       if (keptMalloc(&pw.wNvf4, triin8_12::N_NVF4_W_BYTES) != cudaSuccess || !pw.wNvf4) {
         (void)cudaGetLastError();

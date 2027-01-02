@@ -1089,6 +1089,7 @@ __device__ __forceinline__ uint8_t n_e2m1_code(float x) {
 }
 #endif
 
+#if defined(CUBLAS_VER_MAJOR) && (CUBLAS_VER_MAJOR >= 13)
 static __global__ void __launch_bounds__(256)
 packTriIn8Nvf4FragK(const float* __restrict__ ap, const float* __restrict__ ag,
                      const float* __restrict__ bp, const float* __restrict__ bg,
@@ -1175,6 +1176,7 @@ packTriIn8Nvf4FragK(const float* __restrict__ ap, const float* __restrict__ ag,
   (void)ap; (void)ag; (void)bp; (void)bg; (void)gl; (void)wBuf;
 #endif
 }
+#endif
 
 template <bool RAW, bool TRANS_AB>
 static __global__ void __launch_bounds__(128, 4)
@@ -1525,6 +1527,9 @@ bool launchNvf4U8(const half* X, const float* mask, const PackedW& pw,
         (uintptr_t)b4 | (uintptr_t)sfB | (uintptr_t)t2u8) & 15u) != 0u) {
     return false;
   }
+  if (stats && (((uintptr_t)lnW & 15u) != 0u || (lnB && ((uintptr_t)lnB & 15u) != 0u))) {
+    return false;
+  }
   if (cudaPeekAtLastError() != cudaSuccess) return false;
   const unsigned gnEff = gn ? gn : (unsigned)nc;
   const dim3 ngrid((unsigned)(kPad >> 6), gnEff);
@@ -1648,7 +1653,7 @@ bool packWeights(const float* ap, const float* ag, const float* bp, const float*
   packTriIn8Mx8FragK<<<(mtotal + 255) / 256, 256, 0, stream>>>(ap, ag, bp, bg, gl, w8, sfW);
   if (cudaPeekAtLastError() != cudaSuccess) { (void)cudaGetLastError(); return false; }
   out.w8 = w8; out.sfW = sfW;
-#if LF_RFD4P_TRIIN8_NVF4_SM12
+#if LF_RFD4P_TRIIN8_NVF4_SM12 && defined(CUBLAS_VER_MAJOR) && (CUBLAS_VER_MAJOR >= 13)
   if (out.wNvf4) {
     const int ntotal = W_ROWS * NK64;
     packTriIn8Nvf4FragK<<<(ntotal + 255) / 256, 256, 0, stream>>>(ap, ag, bp, bg, gl, out.wNvf4);
@@ -1670,7 +1675,7 @@ bool packWeights(const float* ap, const float* ag, const float* bp, const float*
   }
   out.w8 = w8;
   out.sfW = sfW;
-#if LF_RFD4P_TRIIN8_NVF4_SM12
+#if LF_RFD4P_TRIIN8_NVF4_SM12 && defined(CUBLAS_VER_MAJOR) && (CUBLAS_VER_MAJOR >= 13)
   if (out.wNvf4) {
     const int ntotal = W_ROWS * NK64;
     packTriIn8Nvf4FragK<<<(ntotal + 255) / 256, 256, 0, stream>>>(ap, ag, bp, bg, gl, out.wNvf4);

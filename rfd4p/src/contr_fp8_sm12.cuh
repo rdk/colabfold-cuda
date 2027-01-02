@@ -219,6 +219,7 @@ inline bool prepareNvf4(int nc, int kPad, int cH, Plan** outPlan = nullptr) {
     if (pl.op) cublasLtMatmulDescDestroy(pl.op);
     if (pl.la) cublasLtMatrixLayoutDestroy(pl.la);
     if (pl.lb) cublasLtMatrixLayoutDestroy(pl.lb);
+    if (pl.lc) cublasLtMatrixLayoutDestroy(pl.lc);
     if (lc) cublasLtMatrixLayoutDestroy(lc);
     (void)cudaGetLastError();
     return false;
@@ -303,16 +304,22 @@ inline bool runNvf4(const uint8_t* b4, const uint8_t* sfB, const uint8_t* a4, co
                            &pl->algos[k], st.ws, pl->wsSizes[k], STREAM) != CUBLAS_STATUS_SUCCESS) {
           (void)cudaGetLastError(); continue;
         }
-        cudaEventRecord(ev0, STREAM);
+        if (cudaEventRecord(ev0, STREAM) != cudaSuccess) {
+          (void)cudaGetLastError(); continue;
+        }
         if (cublasLtMatmul(st.lt, pl->op, &alpha, b4, pl->la, a4, pl->lb, &beta, xT, pl->lc, xT, pl->lc,
                            &pl->algos[k], st.ws, pl->wsSizes[k], STREAM) != CUBLAS_STATUS_SUCCESS) {
           (void)cudaGetLastError(); continue;
         }
-        cudaEventRecord(ev1, STREAM);
+        if (cudaEventRecord(ev1, STREAM) != cudaSuccess) {
+          (void)cudaGetLastError(); continue;
+        }
         if (cudaEventSynchronize(ev1) == cudaSuccess) {
           float ms = 0.f;
-          if (cudaEventElapsedTime(&ms, ev0, ev1) == cudaSuccess && (!anyOk || ms < bestMs)) {
-            bestMs = ms; bestIdx = k; anyOk = true;
+          if (cudaEventElapsedTime(&ms, ev0, ev1) == cudaSuccess) {
+            if (!anyOk || ms < bestMs) { bestMs = ms; bestIdx = k; anyOk = true; }
+          } else {
+            (void)cudaGetLastError();
           }
         } else {
           (void)cudaGetLastError();
